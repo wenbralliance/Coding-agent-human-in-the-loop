@@ -44,6 +44,18 @@ jobs:
           if (-not $zip) { throw "未找到发布 ZIP" }
           $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($zip.Name)" | Set-Content -LiteralPath "$($zip.FullName).sha256" -Encoding ascii
+      - name: Remove non-release assets on republish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            foreach ($asset in @("knowledge_graph_report.md", "knowledge_graph_report.json")) {
+              gh release delete-asset $env:GITHUB_REF_NAME $asset --repo $env:GITHUB_REPOSITORY --yes 2>$null
+            }
+          }
+          exit 0
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -56,5 +68,3 @@ jobs:
           files: |
             dist/CodingAgent-v*-Windows-x64.zip
             dist/CodingAgent-v*-Windows-x64.zip.sha256
-            evals/knowledge_graph_report.md
-            evals/knowledge_graph_report.json
