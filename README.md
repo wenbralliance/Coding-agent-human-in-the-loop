@@ -15,7 +15,7 @@
 
 **当前版本：v1.3.0 — Project Intelligence（项目智能与多 Agent）**
 发布日期：2026-11-26
-发布分支：`codex/release-v1.3.0-project-intelligence`
+发布分支：`release-v1.3.0-project-intelligence`
 Git 标签：`v1.3.0`
 
 Project Intelligence 把本地 Coding Agent 升级为理解项目结构、支持多会话并发、多 Agent 角色协作、真实验证门禁、快照回滚和自动发布的工程化运行时。
