@@ -563,6 +563,7 @@ def _git_executable_for_status() -> str | None:
 
 def _workspace_changed_file_snapshot(workspace: Path) -> dict[str, dict]:
     """Capture currently changed files so Bash calls can report edits and stats."""
+    workspace = Path(workspace).expanduser().resolve()
     if not (workspace / ".git").exists():
         return {}
     git = _git_executable_for_status()
