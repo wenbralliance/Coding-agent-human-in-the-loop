@@ -323,7 +323,7 @@
         let sessionId = "";
         let pendingDeleteSession = null;
         let isDeletingSession = false;
-        let isStreaming = false;
+        const streamingSessions = new Map();
         let toastTimer = null;
         let sessionsCache = [];
         const sessionsById = new Map();
@@ -342,6 +342,16 @@
             run_file: '运行代码',
             analyze_code: '分析代码',
             review_code: '审查代码'
+            ,bash_exec: '执行 Bash'
+            ,bash_reset: '重置 Shell'
+            ,todo_write: '更新计划'
+            ,todo_read: '读取计划'
+            ,knowledge_index: '刷新知识图谱'
+            ,knowledge_search: '检索知识图谱'
+            ,knowledge_impact: '分析修改影响'
+            ,knowledge_architecture: '读取系统架构'
+            ,workspace_snapshot: '创建快照'
+            ,workspace_rollback: '恢复快照'
         };
 
         const runStatusLabels = {
@@ -419,6 +429,26 @@
             activity.hidden = false;
         }
 
+        function isSessionStreaming(id) {
+            return streamingSessions.has(id);
+        }
+
+        function renderStreamingSession(id) {
+            const runtime = streamingSessions.get(id);
+            if (!runtime) return;
+            if (runtime.userText) {
+                chatContainer.appendChild(createMessageElement('user', runtime.userText));
+            }
+            const agentDiv = createMessageElement('agent', runtime.content || '思考中...');
+            chatContainer.appendChild(agentDiv);
+            runtime.agentDiv = agentDiv;
+            runtime.contentDiv = agentDiv.querySelector('.msg-content');
+            (runtime.tools || []).forEach(tool => {
+                appendToolStatus(agentDiv, tool.name, tool.content);
+            });
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+        }
+
         function showToast(message, type = 'success') {
             const toast = document.getElementById('toast');
             clearTimeout(toastTimer);
@@ -446,9 +476,15 @@
             document.getElementById('approval-session').textContent =
                 `会话「${getSessionTitle(sessionId)}」`;
             const isBash = data.type === 'bash';
-            document.getElementById('approval-action-label').textContent = isBash
-                ? 'Agent 请求执行 Bash 命令：'
-                : (data.mode === 'gui' ? 'Agent 请求启动窗口程序：' : 'Agent 请求运行脚本：');
+            const isRollback = data.type === 'workspace_rollback';
+            const isVerification = data.type === 'verification';
+            document.getElementById('approval-action-label').textContent = isRollback
+                ? 'Agent 请求恢复 workspace 快照：'
+                : (isVerification
+                    ? 'Verifier 请求执行验证计划：'
+                    : (isBash
+                        ? 'Agent 请求执行 Bash 命令：'
+                        : (data.mode === 'gui' ? 'Agent 请求启动窗口程序：' : 'Agent 请求运行脚本：')));
             document.getElementById('approval-filename').textContent =
                 (isBash ? data.cwd : data.filename) || '未知目标';
             const findings = Array.isArray(data.findings)
@@ -456,7 +492,9 @@
                 : '';
             document.getElementById('approval-code').textContent = isBash
                 ? `${data.command || '（没有可预览的命令）'}\n\n风险等级：${data.risk_level || 'unknown'}${findings ? `\n${findings}` : ''}`
-                : (data.code || '（没有可预览的代码）');
+                : (isVerification
+                    ? `${(data.commands || []).join('\n')}\n\n代码哈希：${data.code_hash || 'unknown'}`
+                    : (data.code || '（没有可预览的代码）'));
         }
 
         function renderSessionList() {
@@ -477,6 +515,7 @@
 
         function clearPendingApproval(id) {
             pendingApprovals.delete(id);
+            streamingSessions.delete(id);
             renderSessionList();
             renderApprovalPanel();
         }
@@ -488,7 +527,7 @@
                 const payload = await response.json();
                 if (payload.pending) {
                     setPendingApproval(id, payload.data);
-                } else if (!isStreaming && pendingApprovals.has(id)) {
+                } else if (!isSessionStreaming(id) && pendingApprovals.has(id)) {
                     clearPendingApproval(id);
                 }
             } catch (error) {
@@ -525,13 +564,19 @@
                 badge.textContent = '待审批';
                 item.appendChild(badge);
             }
+            if (isSessionStreaming(session.id)) {
+                const runningBadge = document.createElement('span');
+                runningBadge.className = 'session-approval-badge';
+                runningBadge.textContent = '运行中';
+                item.appendChild(runningBadge);
+            }
             item.appendChild(deleteButton);
             return item;
         }
 
         function openDeleteSessionModal(session) {
-            if (isStreaming) {
-                showToast('请等待当前任务完成后再删除会话', 'error');
+            if (isSessionStreaming(session.id)) {
+                showToast('请等待该会话任务完成后再删除', 'error');
                 return;
             }
             pendingDeleteSession = session;
@@ -637,6 +682,7 @@
                         chatContainer.appendChild(createMessageElement(isUser ? 'user' : 'agent', m.content));
                     });
                 }
+                renderStreamingSession(id);
                 chatContainer.scrollTop = chatContainer.scrollHeight;
             } catch(e) { console.error(e); }
         }
@@ -713,8 +759,8 @@
 
         // 聊天
         async function sendMessage() {
-            if (isStreaming) {
-                showToast('请等待当前任务完成', 'error');
+            if (sessionId && isSessionStreaming(sessionId)) {
+                showToast('当前会话已有任务运行中', 'error');
                 return;
             }
             if (pendingApprovals.has(sessionId)) {
@@ -743,7 +789,15 @@
             const contentDiv = agentDiv.querySelector('.msg-content');
             chatContainer.scrollTop = chatContainer.scrollHeight;
 
-            isStreaming = true;
+            const runtime = {
+                userText: text,
+                content: '思考中...',
+                tools: [],
+                agentDiv,
+                contentDiv
+            };
+            streamingSessions.set(requestSessionId, runtime);
+            renderSessionList();
             try {
                 const response = await fetch('/api/chat', {
                     method: 'POST',
@@ -767,11 +821,15 @@
                     await rollbackFailedNewSession(requestSessionId);
                 }
             } finally {
-                isStreaming = false;
+                if (streamingSessions.get(requestSessionId) === runtime) {
+                    streamingSessions.delete(requestSessionId);
+                }
+                renderSessionList();
             }
         }
 
         async function processStream(response, agentDiv, contentDiv, streamSessionId) {
+            const runtime = streamingSessions.get(streamSessionId);
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
@@ -787,6 +845,10 @@
                 for (const line of lines) {
                     if (!line.startsWith('data: ')) continue;
                     const data = JSON.parse(line.slice(6));
+                    if (runtime?.agentDiv) {
+                        agentDiv = runtime.agentDiv;
+                        contentDiv = runtime.contentDiv;
+                    }
 
                     if (data.type === 'text') {
                         if (!hasText) {
@@ -794,11 +856,17 @@
                             hasText = true;
                         }
                         contentDiv.textContent += data.content;
+                        if (runtime) runtime.content = contentDiv.textContent;
                     } else if (data.type === 'tool_end') {
                         appendToolStatus(agentDiv, data.name, data.content);
                         contentDiv.textContent = '继续思考中...';
+                        if (runtime) {
+                            runtime.tools.push({ name: data.name, content: data.content });
+                            runtime.content = contentDiv.textContent;
+                        }
                     } else if (data.type === 'interrupt') {
                         contentDiv.textContent = '⏸️ 等待人工审批...';
+                        if (runtime) runtime.content = contentDiv.textContent;
                         setPendingApproval(streamSessionId, data.data);
                         if (streamSessionId !== sessionId) {
                             showToast(`会话「${getSessionTitle(streamSessionId)}」有一条审批请求`);
@@ -806,12 +874,17 @@
                         return 'interrupt';
                     } else if (data.type === 'error') {
                         contentDiv.textContent = `[错误] ${data.content}`;
+                        if (runtime) runtime.content = contentDiv.textContent;
                         terminalStatus = 'error';
                     } else if (data.type === 'warning') {
                         showToast(data.content, 'error');
                     } else if (data.type === 'limit') {
                         contentDiv.textContent = data.content;
+                        if (runtime) runtime.content = contentDiv.textContent;
                         hasText = true;
+                    } else if (data.type === 'verification') {
+                        contentDiv.textContent = `[Verifier] ${data.content}`;
+                        if (runtime) runtime.content = contentDiv.textContent;
                     }
                     chatContainer.scrollTop = chatContainer.scrollHeight;
                 }
@@ -822,14 +895,22 @@
         async function submitApproval(action) {
             const approvalSessionId = sessionId;
             const approval = pendingApprovals.get(approvalSessionId);
-            if (!approval || isStreaming) return;
+            if (!approval || isSessionStreaming(approvalSessionId)) return;
 
             const agentDivs = document.querySelectorAll('.msg.agent');
             const lastAgentDiv = agentDivs[agentDivs.length - 1];
             const contentDiv = lastAgentDiv?.querySelector('.msg-content');
             const panelButtons = document.querySelectorAll('.approval-panel-actions button');
 
-            isStreaming = true;
+            const approvalRuntime = {
+                userText: null,
+                content: action === 'approve' ? '已批准，正在执行...' : '已拒绝，正在处理...',
+                tools: [],
+                agentDiv: lastAgentDiv,
+                contentDiv
+            };
+            streamingSessions.set(approvalSessionId, approvalRuntime);
+            renderSessionList();
             panelButtons.forEach(button => { button.disabled = true; });
             if (contentDiv) {
                 contentDiv.textContent = action === 'approve' ? '已批准，正在执行...' : '已拒绝，正在处理...';
@@ -853,7 +934,10 @@
                 if (contentDiv) contentDiv.textContent = '审批请求失败: ' + e.message;
                 showToast(`审批失败：${e.message}`, 'error');
             } finally {
-                isStreaming = false;
+                if (streamingSessions.get(approvalSessionId) === approvalRuntime) {
+                    streamingSessions.delete(approvalSessionId);
+                }
+                renderSessionList();
                 panelButtons.forEach(button => { button.disabled = false; });
             }
         }

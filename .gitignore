@@ -19,6 +19,8 @@ data/
 workspace/
 logs/
 *.log
+.kg-eval/
+/session_worktrees/
 
 # Dependencies and editor files
 node_modules/

@@ -1,0 +1,57 @@
+name: coding-agent-release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - name: Verify tag and source versions
+        shell: pwsh
+        run: ./scripts/verify-release-version.ps1 -Tag $env:GITHUB_REF_NAME
+      - run: uv sync --frozen
+      - run: npm ci
+      - run: npm run test:ci
+      - name: Build Windows portable package
+        run: npm run build:desktop
+      - name: Smoke test packaged backend and bundled Git Bash
+        shell: pwsh
+        run: ./scripts/smoke-packaged.ps1
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path dist/CodingAgent-v*-Windows-x64.zip | Select-Object -First 1
+          if (-not $zip) { throw "未找到发布 ZIP" }
+          $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($zip.Name)" | Set-Content -LiteralPath "$($zip.FullName).sha256" -Encoding ascii
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/CodingAgent-v*-Windows-x64.zip
+            dist/CodingAgent-v*-Windows-x64.zip.sha256
+            evals/knowledge_graph_report.md
+            evals/knowledge_graph_report.json

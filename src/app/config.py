@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     LLM_BASE_URL: str = "https://api.deepseek.com"
     LLM_MODEL: str = "deepseek-chat"
     LLM_TEMPERATURE: float = 0.7
-    LLM_MAX_TOKENS: int = 4096
+    LLM_MAX_TOKENS: int = 8192
     LLM_MAX_RETRIES: int = 3
     LLM_RETRY_BACKOFF: float = 1.0
     LLM_TIMEOUT: int = 60
@@ -72,12 +72,20 @@ class Settings(BaseSettings):
     BASH_EXECUTABLE: str = ""
     BASH_TIMEOUT: int = 60
     BASH_OUTPUT_MAX_BYTES: int = 32_000
+    BASH_BATCH_MAX_FILES: int = 40
+    BASH_BATCH_MAX_CHARS: int = 200_000
     BASH_SESSION_IDLE_SECONDS: int = 600
     MAX_BASH_SESSIONS: int = 4
     MAX_PARALLEL_TOOLS: int = 4
-    MAX_CONCURRENT_TASKS: int = 2
+    MAX_CONCURRENT_TASKS: int = 4
     TASK_QUEUE_TIMEOUT: float = 10.0
     LOOP_REPEAT_THRESHOLD: int = 3
+    AGENT_MAX_ROUNDS: int = 32
+    MULTI_AGENT_ENABLED: bool = True
+    REVIEW_AGENT_ENABLED: bool = True
+    REVIEW_ONLY_IN_CANARY: bool = True
+    MAX_REPAIR_PLANNER_ATTEMPTS: int = 3
+    # 保留旧配置供 v1.1 对照评测读取；当前工作流使用 AGENT_MAX_ROUNDS。
     MAX_TOOL_ROUNDS: int = 12
     MAX_READ_FILES: int = 50
     MAX_READ_CHARS_PER_CALL: int = 100_000
@@ -86,7 +94,7 @@ class Settings(BaseSettings):
     ALERT_TOOL_FAILURE_RATE: float = 0.2
     ALERT_TOOL_WINDOW_SIZE: int = 20
     ALERT_APPROVAL_WAIT_SECONDS: int = 600
-    WORKFLOW_VERSION: str = "v1.2.0-guarded"
+    WORKFLOW_VERSION: str = "v1.3.0-project-intelligence"
     CANARY_VERSION: str = ""
     CANARY_PERCENT: int = 0
     MEMORY_CONFIDENCE_THRESHOLD: float = 0.6

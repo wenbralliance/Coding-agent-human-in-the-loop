@@ -1,5 +1,8 @@
 import asyncio
+import atexit
 import json
+import re
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,12 +18,22 @@ from pydantic import BaseModel
 
 from app.graph.state import AgentState
 from app.graph.nodes import prepare_context, agent_node, tools_node, tool_limit, save_and_extract
-from app.graph.edges import route_after_agent, route_after_tools
+from app.graph.edges import (
+    route_after_agent,
+    route_after_review,
+    route_after_tools,
+    route_after_verifier,
+)
+from app.agents.planner import planner_node
+from app.agents.verifier import verifier_node
+from app.agents.repair_planner import repair_planner_node
+from app.agents.reviewer import reviewer_node
 from app.graph.todo import todo_registry
 from app.memory.store import MemoryStore
 from app.api.schemas import ChatRequest
 from app.api.settings import router as settings_router
-from app.config import settings
+from app.api.knowledge import router as knowledge_router
+from app.config import APP_HOME, settings
 from app.db.connection import db_session
 from app.db.schema import create_all_tables
 from app.llm.resilience import get_llm_circuit_snapshot
@@ -35,10 +48,11 @@ from app.observability import (
 )
 from app.release import should_rollback_canary, workflow_version_for_session
 from app.runtime.concurrency import TaskCapacityError, task_capacity
+from app.runtime.session_workspace import session_workspaces
 from app.tools.bash import bash_sessions, find_bash_executable
-from app.tools.process_manager import process_registry
+from app.tools.process_manager import process_registry, tool_session
 
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Command
 from langchain_core.messages import HumanMessage
@@ -73,29 +87,58 @@ store = MemoryStore()
 # 👇 重新编译图，这次必须挂载 MemorySaver（断点保存器）
 builder = StateGraph(AgentState)
 builder.add_node("prepare", prepare_context)
+builder.add_node("planner", planner_node)
 builder.add_node("agent", agent_node)
 builder.add_node("tools", tools_node)
+builder.add_node("verifier", verifier_node)
+builder.add_node("repair_planner", repair_planner_node)
+builder.add_node("reviewer", reviewer_node)
 builder.add_node("limit", tool_limit)
 builder.add_node("save", save_and_extract)
 builder.add_edge(START, "prepare")
-builder.add_edge("prepare", "agent")
+builder.add_edge("prepare", "planner")
+builder.add_edge("planner", "agent")
 builder.add_conditional_edges(
     "agent",
     route_after_agent,
-    {"tools": "tools", "limit": "limit", "save": "save"},
+    {"tools": "tools", "limit": "limit", "save": "save", "review": "reviewer"},
 )
 builder.add_conditional_edges(
     "tools",
     route_after_tools,
-    {"agent": "agent", "limit": "limit"},
+    {"agent": "agent", "limit": "limit", "verify": "verifier"},
+)
+builder.add_conditional_edges(
+    "verifier",
+    route_after_verifier,
+    {"repair_plan": "repair_planner", "agent": "agent"},
+)
+builder.add_edge("repair_planner", "agent")
+builder.add_conditional_edges(
+    "reviewer",
+    route_after_review,
+    {"agent": "agent", "save": "save"},
 )
 builder.add_edge("limit", "save")
 builder.add_edge("save", END)
 
-memory = MemorySaver()
+checkpoint_path = Path(settings.DB_PATH)
+if not checkpoint_path.is_absolute():
+    checkpoint_path = APP_HOME / checkpoint_path
+checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+checkpoint_connection = sqlite3.connect(
+    str(checkpoint_path),
+    check_same_thread=False,
+)
+atexit.register(checkpoint_connection.close)
+checkpoint_connection.execute("PRAGMA journal_mode=WAL")
+checkpoint_connection.execute("PRAGMA busy_timeout=5000")
+memory = SqliteSaver(checkpoint_connection)
+memory.setup()
 graph = builder.compile(checkpointer=memory)
 
 app.include_router(settings_router)
+app.include_router(knowledge_router)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -144,6 +187,7 @@ def health():
             "available_slots": task_capacity.available_slots,
             "max_concurrent": settings.MAX_CONCURRENT_TASKS,
         },
+        "checkpoint": {"backend": "sqlite"},
     }
 
 
@@ -223,19 +267,21 @@ async def _finish_run_from_state(
     )
 
 
-async def _stream_graph(graph_input, config: dict):
+async def _stream_graph(graph_input, config: dict, session_id: str):
     """统一处理首次对话和审批恢复的 SSE 事件。"""
-    async for mode, chunk in graph.astream(
-        graph_input,
-        config=config,
-        stream_mode=["updates", "custom"],
-    ):
+    with tool_session(session_id):
+      async for mode, chunk in graph.astream(
+          graph_input,
+          config=config,
+          stream_mode=["updates", "custom"],
+      ):
         if mode == "custom":
             if isinstance(chunk, dict) and chunk.get("type") in {
                 "text",
                 "warning",
                 "limit",
                 "error",
+                "verification",
             }:
                 yield _sse(chunk)
             continue
@@ -285,7 +331,7 @@ def _streaming_response(
             async with task_capacity.slot(session_id) as acquired:
                 with run_context(run_id, session_id, workflow_version):
                     stream_status = "completed"
-                    async for event in _stream_graph(graph_input, config):
+                    async for event in _stream_graph(graph_input, config, session_id):
                         if '"type": "interrupt"' in event:
                             stream_status = "paused"
                         yield event
@@ -344,7 +390,22 @@ async def chat_endpoint(req: ChatRequest):
     else:
         store.ensure_session(session_id)
 
-    todo_registry.clear(session_id)
+    continuation = bool(
+        re.match(
+            r"^\s*(?:继续|接着|continue|resume)(?:\b|[\s，,。.!！])",
+            req.message,
+            re.IGNORECASE,
+        )
+    )
+    if continuation:
+        resumed_items = todo_registry.load_latest(session_id)
+    else:
+        todo_registry.clear(session_id)
+        resumed_items = []
+    try:
+        await asyncio.to_thread(session_workspaces.ensure, session_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"创建会话 worktree 失败: {exc}") from exc
     run_id = new_run_id()
     workflow_version = workflow_version_for_session(session_id)
     start_task_run(run_id, session_id, workflow_version, req.message)
@@ -355,11 +416,21 @@ async def chat_endpoint(req: ChatRequest):
         "user_input": req.message,
         "messages": [HumanMessage(content=req.message)],
         "tool_rounds": 0,
-        "todos": [],
+        "todos": [item.model_dump() for item in resumed_items],
         "recent_tool_signatures": [],
         "loop_detected": False,
         "loop_recovery_count": 0,
         "termination_reason": "",
+        "is_continuation": continuation,
+        "context_pack": {},
+        "verification_todo_id": "",
+        "verification_status": "",
+        "verification_result": {},
+        "repair_attempts": 0,
+        "review_status": "",
+        "review_attempts": 0,
+        "review_findings": [],
+        "repair_hypothesis": {},
     }
     # 必须传入 config，指定 thread_id (即 session_id)，MemorySaver 才知道存哪
     config = _run_config(session_id)
@@ -375,7 +446,10 @@ async def chat_endpoint(req: ChatRequest):
 @app.post("/api/approve")
 async def approve_endpoint(req: ApproveRequest):
     config = _run_config(req.session_id)
+    await asyncio.to_thread(session_workspaces.ensure, req.session_id)
     current_state = await _task_state(config)
+    if not todo_registry.get(req.session_id):
+        todo_registry.load_latest(req.session_id)
     run_id = str(current_state.get("run_id") or new_run_id())
     workflow_version = str(
         current_state.get("workflow_version")
@@ -451,10 +525,35 @@ async def get_pending_approval(session_id: str):
 @app.get("/api/sessions/{session_id}/todos")
 def get_session_todos(session_id: str):
     items = todo_registry.get(session_id)
+    with db_session() as db:
+        revisions = db.execute(
+            """
+            SELECT version, reason, plan_sha256, items_json, waves_json, created_at
+            FROM agent_plan_revisions
+            WHERE session_id = ?
+            ORDER BY version DESC
+            LIMIT 20
+            """,
+            (session_id,),
+        ).fetchall()
     return {
         "session_id": session_id,
         "items": [item.model_dump() for item in items],
+        "revisions": [
+            {
+                **dict(row),
+                "items_json": json.loads(row["items_json"]),
+                "waves_json": json.loads(row["waves_json"]),
+            }
+            for row in revisions
+        ],
     }
+
+
+@app.get("/api/sessions/{session_id}/workspace")
+async def get_session_workspace(session_id: str):
+    workspace = await asyncio.to_thread(session_workspaces.ensure, session_id)
+    return workspace.as_dict()
 
 
 @app.get("/api/metrics")
@@ -498,7 +597,8 @@ async def delete_session_endpoint(session_id: str):
     process_registry.stop_session(session_id)
     bash_sessions.close(session_id)
     todo_registry.clear(session_id)
-    return {"status": "ok", **counts}
+    workspace_cleanup = session_workspaces.cleanup(session_id)
+    return {"status": "ok", **counts, "workspace": workspace_cleanup}
 
 
 @app.post("/api/sessions")

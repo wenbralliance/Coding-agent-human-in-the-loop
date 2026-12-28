@@ -116,7 +116,7 @@ class Tool:
                     },
                     ensure_ascii=False,
                 )
-            except (JSONDecodeError, ValidationError) as exc:
+            except (JSONDecodeError, ValidationError, ValueError) as exc:
                 status = "error"
                 error_code = "INVALID_ARGUMENT"
                 result = json.dumps(

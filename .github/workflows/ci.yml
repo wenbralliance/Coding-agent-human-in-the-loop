@@ -1,0 +1,58 @@
+name: coding-agent-ci
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "codex/release-*"
+      - "codex/feature-*"
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: uv sync --frozen
+      - run: npm ci
+      - run: npm run test:ci
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: knowledge-graph-report
+          path: |
+            evals/knowledge_graph_report.json
+            evals/knowledge_graph_report.md
+
+  desktop-build:
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: uv sync --frozen
+      - run: npm ci
+      - run: npm run build:desktop
+      - run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-packaged.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodingAgent-Windows-x64
+          path: dist/CodingAgent-v*-Windows-x64.zip

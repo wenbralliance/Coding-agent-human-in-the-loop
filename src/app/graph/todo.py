@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 from collections import defaultdict, deque
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from app.db.connection import db_session
+from app.observability import get_run_context
+from app.runtime.verification import verification_gate
 
 TodoStatus = Literal["pending", "in_progress", "completed", "blocked"]
 
@@ -12,6 +18,24 @@ TodoStatus = Literal["pending", "in_progress", "completed", "blocked"]
 class TodoItem(BaseModel):
     id: str = Field(min_length=1, max_length=40, description="稳定的任务步骤 ID")
     title: str = Field(min_length=1, max_length=200, description="可验证的任务步骤")
+    goal: str = Field(
+        default="",
+        max_length=500,
+        description="该步骤要实现的具体目标",
+    )
+    acceptance_criteria: list[str] = Field(
+        default_factory=list,
+        description="完成该步骤必须满足的可验证条件",
+    )
+    evidence_node_ids: list[int] = Field(
+        default_factory=list,
+        description="制定该步骤所依赖的知识图谱节点 ID",
+    )
+    verification_commands: list[str] = Field(
+        default_factory=list,
+        description="验证该步骤的命令或检查项",
+    )
+    risk: Literal["low", "medium", "high"] = "medium"
     status: TodoStatus = "pending"
     depends_on: list[str] = Field(
         default_factory=list,
@@ -25,6 +49,12 @@ class TodoItem(BaseModel):
 
 class TodoWriteArgs(BaseModel):
     items: list[TodoItem] = Field(min_length=1, max_length=30)
+    reason: str = Field(
+        default="initial",
+        min_length=1,
+        max_length=300,
+        description="本次创建或修订计划的简短原因",
+    )
 
 
 class TodoReadArgs(BaseModel):
@@ -49,6 +79,8 @@ def validate_todo_items(items: list[TodoItem]) -> None:
             )
         if item.id in item.depends_on:
             raise TodoPlanError(f"步骤 {item.id} 不能依赖自身")
+        if any(node_id <= 0 for node_id in item.evidence_node_ids):
+            raise TodoPlanError(f"步骤 {item.id} 的 evidence_node_ids 必须为正整数")
 
     indegree = {item.id: len(set(item.depends_on)) for item in items}
     dependents: dict[str, set[str]] = defaultdict(set)
@@ -102,9 +134,29 @@ class TodoRegistry:
         self._lock = threading.Lock()
         self._plans: dict[str, list[TodoItem]] = {}
 
-    def set(self, session_id: str, items: list[TodoItem]) -> None:
+    def set(
+        self,
+        session_id: str,
+        items: list[TodoItem],
+        *,
+        reason: str = "initial",
+        persist: bool = True,
+    ) -> int:
+        previous = {item.id: item.status for item in self.get(session_id)}
+        if persist:
+            for item in items:
+                if item.status == "completed" and previous.get(item.id) != "completed":
+                    gate = verification_gate(session_id, item)
+                    if not gate["passed"]:
+                        raise TodoPlanError(
+                            f"步骤 {item.id} 不能标记为 completed：{gate['reason']}。"
+                            "请先执行全部 verification_commands，并根据实际退出码记录结果。"
+                        )
         with self._lock:
             self._plans[session_id] = list(items)
+        if persist:
+            return self._persist_revision(session_id, items, reason)
+        return 0
 
     def get(self, session_id: str) -> list[TodoItem]:
         with self._lock:
@@ -114,14 +166,91 @@ class TodoRegistry:
         with self._lock:
             self._plans.pop(session_id, None)
 
+    def load_latest(self, session_id: str) -> list[TodoItem]:
+        with db_session() as db:
+            row = db.execute(
+                """
+                SELECT items_json
+                FROM agent_plan_revisions
+                WHERE session_id = ?
+                ORDER BY version DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return []
+        try:
+            items = [
+                TodoItem.model_validate(item)
+                for item in json.loads(row["items_json"])
+            ]
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return []
+        with self._lock:
+            self._plans[session_id] = list(items)
+        return items
+
+    def _persist_revision(
+        self,
+        session_id: str,
+        items: list[TodoItem],
+        reason: str,
+    ) -> int:
+        item_payload = [item.model_dump() for item in items]
+        waves = build_execution_waves(items)
+        encoded = json.dumps(
+            item_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        run_context = get_run_context()
+        with db_session() as db:
+            row = db.execute(
+                """
+                SELECT COALESCE(MAX(version), 0) AS version
+                FROM agent_plan_revisions
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            version = int(row["version"]) + 1
+            db.execute(
+                """
+                INSERT INTO agent_plan_revisions
+                    (session_id, run_id, version, reason, plan_sha256,
+                     items_json, waves_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    run_context.run_id if run_context else None,
+                    version,
+                    reason.strip() or "update",
+                    digest,
+                    json.dumps(item_payload, ensure_ascii=False),
+                    json.dumps(waves, ensure_ascii=False),
+                ),
+            )
+        return version
+
 
 todo_registry = TodoRegistry()
 
 
-def todo_payload(items: list[TodoItem]) -> dict:
+def todo_payload(
+    items: list[TodoItem],
+    *,
+    version: int | None = None,
+    reason: str | None = None,
+) -> dict:
     waves = build_execution_waves(items)
     return {
         "status": "updated",
+        "version": version,
+        "reason": reason,
         "items": [item.model_dump() for item in items],
         "execution_waves": waves,
         "summary": {

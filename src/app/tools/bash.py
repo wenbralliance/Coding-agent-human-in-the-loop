@@ -14,14 +14,24 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from langgraph.types import interrupt
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.config import settings
+from app.graph.todo import todo_registry
 from app.observability import (
     approval_pending_seconds,
     record_approval_decision,
     record_approval_pending,
     record_audit,
+)
+from app.runtime.verification import (
+    matching_verification_command,
+    record_verification_result,
+)
+from app.runtime.workspace import (
+    should_snapshot_assessment,
+    workspace_write_coordinator,
+    workspace_snapshots,
 )
 from app.security import CommandAssessment, assess_bash_command
 from app.tools.base import tool
@@ -345,20 +355,34 @@ rm -f "$__ca_out" "$__ca_err" "$__ca_cwd"
     def close(self) -> None:
         if self.process.poll() is None:
             _terminate_process_tree(self.process)
+        if getattr(self, "_reader", None) is not None and self._reader.is_alive():
+            self._reader.join(timeout=1.0)
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 class BashSessionManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, PersistentBashSession] = {}
+        self._session_locks: dict[str, threading.Lock] = {}
 
-    def _close_old_sessions(self) -> None:
+    def _session_lock(self, session_id: str) -> threading.Lock:
+        with self._lock:
+            return self._session_locks.setdefault(session_id, threading.Lock())
+
+    def _close_old_sessions(self, protected_session_id: str = "") -> None:
         now = time.monotonic()
         idle_limit = max(60, settings.BASH_SESSION_IDLE_SECONDS)
         expired = [
             session_id
             for session_id, session in self._sessions.items()
-            if now - session.last_used > idle_limit or not session.alive
+            if session_id != protected_session_id
+            and (now - session.last_used > idle_limit or not session.alive)
         ]
         for session_id in expired:
             session = self._sessions.pop(session_id, None)
@@ -366,10 +390,12 @@ class BashSessionManager:
                 session.close()
 
         while len(self._sessions) >= max(1, settings.MAX_BASH_SESSIONS):
-            oldest = min(
-                self._sessions,
-                key=lambda key: self._sessions[key].last_used,
-            )
+            candidates = [
+                key for key in self._sessions if key != protected_session_id
+            ]
+            if not candidates:
+                break
+            oldest = min(candidates, key=lambda key: self._sessions[key].last_used)
             self._sessions.pop(oldest).close()
 
     def execute(
@@ -388,22 +414,25 @@ class BashSessionManager:
             finally:
                 session.close()
 
-        with self._lock:
-            self._close_old_sessions()
-            session = self._sessions.get(session_id)
-            if session is None or not session.alive:
-                session = PersistentBashSession(workspace)
-                self._sessions[session_id] = session
+        with self._session_lock(session_id):
+            with self._lock:
+                self._close_old_sessions(protected_session_id=session_id)
+                session = self._sessions.get(session_id)
+                if session is None or not session.alive:
+                    session = PersistentBashSession(workspace)
+                    self._sessions[session_id] = session
             try:
                 return session.execute(command, timeout)
             except BashSessionLostError:
-                self._sessions.pop(session_id, None)
+                with self._lock:
+                    self._sessions.pop(session_id, None)
                 session.close()
                 raise
 
     def close(self, session_id: str) -> bool:
-        with self._lock:
-            session = self._sessions.pop(session_id, None)
+        with self._session_lock(session_id):
+            with self._lock:
+                session = self._sessions.pop(session_id, None)
             if session is None:
                 return False
             session.close()
@@ -413,6 +442,7 @@ class BashSessionManager:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            self._session_locks.clear()
         for session in sessions:
             session.close()
 
@@ -433,11 +463,32 @@ class BashSessionManager:
 bash_sessions = BashSessionManager()
 
 
+class BashFileWrite(BaseModel):
+    path: str = Field(
+        min_length=1,
+        max_length=1_000,
+        description="workspace 内的相对文件路径",
+    )
+    content: str = Field(
+        default="",
+        max_length=200_000,
+        description="完整文件内容",
+    )
+
+
 class BashExecArgs(BaseModel):
     command: str = Field(
-        min_length=1,
+        default="",
         max_length=50_000,
-        description="在同一个 Git Bash 会话中执行的完整命令或脚本。",
+        description="在同一个 Git Bash 会话中执行的完整命令或脚本；可为空。",
+    )
+    files: list[BashFileWrite] = Field(
+        default_factory=list,
+        max_length=40,
+        description=(
+            "一次批量写入多个完整文件。用于新建或大范围修改项目，"
+            "避免每个文件单独消耗一轮工具调用。"
+        ),
     )
     cwd: str = Field(
         default="",
@@ -461,6 +512,12 @@ class BashExecArgs(BaseModel):
         description="本次 Bash 调用超时时间。",
     )
 
+    @model_validator(mode="after")
+    def require_command_or_files(self):
+        if not self.command.strip() and not self.files:
+            raise ValueError("command 与 files 至少提供一项")
+        return self
+
 
 def _resolve_cwd(raw_cwd: str, workspace: Path) -> Path:
     if not raw_cwd.strip():
@@ -475,6 +532,102 @@ def _resolve_cwd(raw_cwd: str, workspace: Path) -> Path:
 
 def _result_json(result: BashResult) -> str:
     return json.dumps(result.as_dict(), ensure_ascii=False)
+
+
+def _prepare_batch_files(
+    files: list[Any],
+    workspace: Path,
+) -> list[tuple[Path, str]]:
+    if len(files) > settings.BASH_BATCH_MAX_FILES:
+        raise ValueError(
+            f"单次最多批量写入 {settings.BASH_BATCH_MAX_FILES} 个文件"
+        )
+    prepared: list[tuple[Path, str]] = []
+    total_chars = 0
+    for item in files or []:
+        if isinstance(item, BashFileWrite):
+            raw_path, content = item.path, item.content
+        elif isinstance(item, dict):
+            raw_path = str(item.get("path") or "")
+            content = str(item.get("content") or "")
+        else:
+            raw_path = str(getattr(item, "path", "") or "")
+            content = str(getattr(item, "content", "") or "")
+        if not raw_path.strip():
+            raise ValueError("批量文件路径不能为空")
+        candidate = Path(raw_path)
+        if candidate.is_absolute():
+            raise ValueError(f"批量文件必须使用 workspace 相对路径: {raw_path}")
+        target = (workspace / candidate).resolve()
+        if not target.is_relative_to(workspace) or target == workspace:
+            raise ValueError(f"不允许写入 workspace 以外路径: {raw_path}")
+        parts = {part.lower() for part in target.relative_to(workspace).parts}
+        if ".git" in parts:
+            raise ValueError("不允许通过批量写入修改 .git")
+        lowered = target.name.lower()
+        if (
+            lowered == ".env"
+            or lowered.endswith((".pem", ".key", ".p12", ".pfx"))
+            or lowered.startswith(("credentials", "id_rsa", "id_ed25519"))
+        ):
+            raise ValueError(f"敏感文件不允许通过批量写入修改: {raw_path}")
+        total_chars += len(content)
+        if total_chars > settings.BASH_BATCH_MAX_CHARS:
+            raise ValueError(
+                f"批量文件内容超过 {settings.BASH_BATCH_MAX_CHARS} 字符上限"
+            )
+        prepared.append((target, content))
+    return prepared
+
+
+def _build_batch_write_script(files: list[tuple[Path, str]]) -> str:
+    if not files:
+        return ""
+    commands = ["set -e"]
+    for target, content in files:
+        commands.append(f"mkdir -p -- {shlex_quote_git_bash(target.parent.as_posix())}")
+        delimiter = f"__CODING_AGENT_FILE_{uuid.uuid4().hex}__"
+        while delimiter in content:
+            delimiter = f"__CODING_AGENT_FILE_{uuid.uuid4().hex}__"
+        encoded = content if content.endswith("\n") or content == "" else content + "\n"
+        commands.append(
+            f"cat > {shlex_quote_git_bash(target.as_posix())} <<'{delimiter}'"
+        )
+        if encoded:
+            commands.append(encoded[:-1])
+        commands.append(delimiter)
+    return "\n".join(commands)
+
+
+def _record_verification_if_matched(
+    *,
+    session_id: str,
+    todo_id: str,
+    command: str,
+    status: str,
+    exit_code: int | None,
+    duration_ms: int,
+) -> None:
+    matched = matching_verification_command(
+        todo_registry.get(session_id),
+        todo_id,
+        command,
+    )
+    if not matched:
+        return
+    verification_status = (
+        "passed"
+        if status == "completed" and exit_code == 0
+        else ("timeout" if status == "timeout" else "failed")
+    )
+    record_verification_result(
+        session_id=session_id,
+        todo_id=todo_id,
+        command=matched,
+        status=verification_status,
+        exit_code=exit_code,
+        duration_ms=duration_ms,
+    )
 
 
 async def _approve_if_needed(assessment: CommandAssessment) -> tuple[bool, str]:
@@ -505,13 +658,15 @@ async def _approve_if_needed(assessment: CommandAssessment) -> tuple[bool, str]:
 
 @tool(
     BashExecArgs,
-    "使用持久 Git Bash 会话执行代码修改、搜索、构建和测试。一次调用可执行多行脚本；"
+    "使用持久 Git Bash 会话执行代码修改、搜索、构建和测试。一次调用可通过 files 数组批量写入多个完整文件，"
+    "也可执行多行脚本；大项目应优先使用 files 批量写入，避免逐文件消耗工具轮次；"
     "删除、Git 破坏性操作、代码执行、网络和非零风险命令会触发审批。"
     "无依赖且只读的多条调用可在同一轮设置 parallel=true 并行执行。",
     timeout=610,
 )
 async def bash_exec(
-    command: str,
+    command: str = "",
+    files: list[BashFileWrite] | None = None,
     cwd: str = "",
     parallel: bool = False,
     todo_id: str = "",
@@ -519,7 +674,12 @@ async def bash_exec(
 ) -> str:
     workspace = get_workspace_dir().resolve()
     task_cwd = _resolve_cwd(cwd, workspace)
-    assessment = assess_bash_command(command, task_cwd, workspace)
+    prepared_files = _prepare_batch_files(files or [], workspace)
+    risk_command = command.strip() or "\n".join(
+        f"touch -- {shlex_quote_git_bash(target.relative_to(workspace).as_posix())}"
+        for target, _content in prepared_files
+    )
+    assessment = assess_bash_command(risk_command, task_cwd, workspace)
 
     if assessment.blocked:
         record_audit(
@@ -550,6 +710,37 @@ async def bash_exec(
             ensure_ascii=False,
         )
 
+    snapshot_id: str | None = None
+    write_guard = None
+    if should_snapshot_assessment(assessment):
+        write_guard = workspace_write_coordinator.write_guard(workspace)
+        await write_guard.__aenter__()
+
+    async def release_write_guard() -> None:
+        if write_guard is not None:
+            await write_guard.__aexit__(None, None, None)
+
+    if write_guard is not None:
+        try:
+            snapshot = await asyncio.to_thread(
+                workspace_snapshots.create,
+                workspace,
+                label=(command.strip().splitlines()[0] if command.strip() else f"batch files: {len(prepared_files)}")
+                or "workspace mutation",
+                session_id=get_current_session() or "unknown",
+                todo_id=todo_id or None,
+            )
+            snapshot_id = snapshot.snapshot_id
+        except Exception as exc:
+            await release_write_guard()
+            return json.dumps(
+                {
+                    "status": "snapshot_failed",
+                    "message": f"无法创建修改前快照，已拒绝执行: {exc}",
+                },
+                ensure_ascii=False,
+            )
+
     effective_parallel = bool(
         parallel
         and not assessment.blocked
@@ -557,10 +748,13 @@ async def bash_exec(
         and assessment.risk_level in {"low", "medium"}
         and (assessment.parallel_safe or bool(todo_id))
     )
-    effective_command = command
+    batch_script = _build_batch_write_script(prepared_files)
+    effective_command = "\n".join(
+        part for part in (batch_script, command) if part.strip()
+    )
     if cwd.strip():
         quoted = shlex_quote_git_bash(str(task_cwd))
-        effective_command = f"cd -- {quoted} || exit 125\n{command}"
+        effective_command = f"cd -- {quoted} || exit 125\n{effective_command}"
     session_id = get_current_session() or "unknown"
     try:
         result = await asyncio.to_thread(
@@ -572,21 +766,52 @@ async def bash_exec(
             timeout=float(min(timeout_seconds, settings.BASH_TIMEOUT)),
         )
     except BashUnavailableError as exc:
+        await release_write_guard()
         return json.dumps(
             {"status": "bash_unavailable", "message": str(exc)},
             ensure_ascii=False,
         )
     except BashTimeoutError as exc:
+        _record_verification_if_matched(
+            session_id=session_id,
+            todo_id=todo_id,
+            command=command,
+            status="timeout",
+            exit_code=None,
+            duration_ms=int(timeout_seconds * 1000),
+        )
+        await release_write_guard()
         return json.dumps(
             {"status": "timeout", "message": str(exc)},
             ensure_ascii=False,
         )
     except BashSessionLostError as exc:
+        _record_verification_if_matched(
+            session_id=session_id,
+            todo_id=todo_id,
+            command=command,
+            status="error",
+            exit_code=None,
+            duration_ms=0,
+        )
+        await release_write_guard()
         return json.dumps(
             {"status": "session_lost", "message": str(exc)},
             ensure_ascii=False,
         )
+    except Exception:
+        await release_write_guard()
+        raise
 
+    await release_write_guard()
+    _record_verification_if_matched(
+        session_id=session_id,
+        todo_id=todo_id,
+        command=command,
+        status=result.status,
+        exit_code=result.exit_code,
+        duration_ms=result.duration_ms,
+    )
     record_audit(
         action="bash_exec",
         resource=str(task_cwd),
@@ -596,11 +821,21 @@ async def bash_exec(
             "risk_level": assessment.risk_level,
             "parallel": effective_parallel,
             "todo_id": todo_id or None,
+            "files_written": len(prepared_files) if result.status == "completed" else 0,
+            "snapshot_id": snapshot_id,
         },
     )
     payload = result.as_dict()
     payload["risk_level"] = assessment.risk_level
     payload["parallel"] = effective_parallel
+    if snapshot_id:
+        payload["snapshot_id"] = snapshot_id
+    if prepared_files:
+        payload["batch_file_count"] = len(prepared_files)
+        payload["files_written"] = [
+            target.relative_to(workspace).as_posix()
+            for target, _content in prepared_files
+        ] if result.status == "completed" else []
     return json.dumps(payload, ensure_ascii=False)
 
 

@@ -7,18 +7,27 @@
 ![LangGraph](https://img.shields.io/badge/Agent-LangGraph-1C3C3C)
 ![Electron](https://img.shields.io/badge/Desktop-Electron-47848F?logo=electron&logoColor=white)
 ![Platform](https://img.shields.io/badge/Desktop-Windows-0078D4)
-![Version](https://img.shields.io/badge/Version-1.2.0-brightgreen)
+![Version](https://img.shields.io/badge/Version-1.3.0-brightgreen)
 
 > 个人项目，仍在持续迭代。当前桌面版优先支持 Windows。
 
 ## 版本信息
 
-**当前版本：v1.2.0 — Guarded Runtime（可治理运行时）**
-发布日期：2026-11-10
-发布分支：`codex/release-v1.2.0-guarded-runtime`
-Git 标签：`v1.2.0`
+**当前版本：v1.3.0 — Project Intelligence（项目智能与多 Agent）**
+发布日期：2026-11-26
+发布分支：`codex/release-v1.3.0-project-intelligence`
+Git 标签：`v1.3.0`
 
-Guarded Runtime 聚焦于把 Coding Agent 从“能执行工具的原型”升级为有任务计划、有权限边界、有故障恢复、有成本上限并能生成量化评测证据的本地运行时。
+Project Intelligence 把本地 Coding Agent 升级为理解项目结构、支持多会话并发、多 Agent 角色协作、真实验证门禁、快照回滚和自动发布的工程化运行时。
+
+### v1.3.0 主要更新
+
+- 新增增量项目知识图谱、Context Pack、影响分析、调用链和系统清单理解。
+- 新增 Planner、Implementer、Verifier、Repair Planner 和灰度 Reviewer 多角色。
+- 多会话默认允许 4 个任务并发，每个会话使用独立 Git worktree 和 `agent/session-*` 分支。
+- 新增批量多文件写入、32 轮工作预算、计划修订、验证命令门禁、修复记录和受控快照回滚。
+- LangGraph 切换为 SQLite Checkpointer，状态可跨后端重启恢复。
+- 新增 GitHub Actions CI 和基于版本标签的 GitHub Release CD。
 
 ### v1.1.0 → v1.2.0
 
@@ -67,9 +76,33 @@ Guarded Runtime 聚焦于把 Coding Agent 从“能执行工具的原型”升�
 
 > 人工审批触发 LangGraph interrupt 时，当前 Trace 可能被 LangSmith 标记为 `error`，这属于预期的工作流中断，不一定是代码执行失败。应结合 `tools` 调用树和审批状态共同判断。
 
+## 项目知识图谱
+
+工作分支新增本地项目知识图谱，将代码、接口、工具、数据库、外部依赖和测试关系保存为可查询的 SQLite 图结构，并为节点与关系保留 `file:line` 证据。
+
+- 深度 Python AST 提取：文件、类、函数、方法、导入、调用、FastAPI 路由、工具装饰器、SQL 读写、数据库表和测试覆盖。
+- 轻量 JavaScript/TypeScript 与系统清单解析：符号、`package.json`、`pyproject.toml`、Docker Compose 服务及 `depends_on`、Kubernetes 工作负载和 OpenAPI 接口。
+- 增量索引：按文件 SHA256 与 extractor 版本只重新解析变化文件；删除文件时同步清理旧节点。
+- 查询能力：节点检索、上下文详情、修改影响分析、调用/依赖链追踪和系统架构摘要。
+- 证据约束：每个静态结论保存文件、行号、片段、extractor 和置信度；启发式调用关系统一降低置信度。
+
+索引当前项目：
+
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m app.knowledge.cli index .
+.\.venv\Scripts\python.exe -m app.knowledge.cli impact . bash_exec --depth 3
+.\.venv\Scripts\python.exe -m app.knowledge.cli trace . chat_endpoint --depth 4
+.\.venv\Scripts\python.exe -m app.knowledge.cli architecture .
+```
+
+Agent 可通过 `knowledge_index`、`knowledge_search`、`knowledge_impact`、`knowledge_trace`、`knowledge_architecture` 使用图谱。当前 Python 采用 AST 精确解析，JavaScript/TypeScript 使用轻量结构提取；跨文件调用仍属于静态分析与启发式解析，运行时动态注入无法仅凭静态图谱确定。
+
+工程验证结果保存在 [evals/knowledge_graph_report.md](evals/knowledge_graph_report.md)，覆盖节点/关系证据、增量索引、接口、工具、数据库、影响分析和调用链。
+
 ## 功能特性
 
-- **计划式 ReAct 编程循环**：Agent 先用 `todo_write` 建立依赖图，再根据工具结果推进和更新任务。
+- **计划式 ReAct 编程循环**：Agent 先用 `todo_write` 建立包含目标、验收条件、证据节点和验证命令的依赖图；每次修订写入 `agent_plan_revisions`。
 - **持久 Git Bash**：同一会话保留 cwd 和环境，一次调用可完成写入、搜索、测试和修复，减少重复工具往返。
 - **依赖感知并行**：依赖完成的独立 todo 可通过 `parallel=true` 使用隔离 Shell 并发执行。
 - **代码执行**：在独立子进程中运行 Python、测试和 Bash 命令，返回结构化状态、退出码和输出。
@@ -80,10 +113,22 @@ Guarded Runtime 聚焦于把 Coding Agent 从“能执行工具的原型”升�
 - **人工审批**：危险 Bash、代码执行和 `run_file` 前暂停图状态，用户批准或拒绝后继续；审批绑定命令和 cwd 哈希。
 - **非阻塞审批框**：审批面板位于输入框上方，不覆盖整个界面，不影响切换或管理其他会话。
 - **错误分类**：区分程序运行错误、依赖缺失、GUI 环境异常、启动失败和执行超时，减少无效修改。
-- **工具调用上限**：默认最多执行 12 轮工具调用；相同调用指纹达到阈值后立即阻断。
+- **大型项目预算**：默认 32 轮工作预算；同一响应中的多个独立批量调用只计一轮，重复调用指纹仍会立即阻断。
+- **多文件批量写入**：`bash_exec(files=[...])` 可在一次工具调用内批量写入多个完整文件，单批默认最多 40 个文件、20 万字符，路径强制限制在 workspace 内。
+- **中断续跑**：todo 修订持久化；达到轮次上限或用户暂停后，在同一会话回复“继续”可从最新计划恢复。
+- **修改快照与回滚**：写入前自动保存源码快照，结果为每次调用返回 `snapshot_id`；受审批保护的 `workspace_rollback` 可恢复快照并删除快照后新增的源码文件。
+- **真实验证门禁**：Bash 实际退出码与 todo 的 `verification_commands` 自动匹配并写入 `verification_runs`；未运行或未通过全部命令的步骤不能标记为 `completed`。
+- **修复记录**：验证失败自动创建 `repair_attempts`，关联最近快照；后续验证通过会把该修复尝试标记为 `resolved`。
+- **多 Agent 角色**：Planner Agent 生成结构化计划，Implementer 负责修改，独立 Verifier 只读执行已审批验证，Repair Planner 根据失败分类提出只读修复建议；灰度版本额外启用 Reviewer/Security Agent 做最终审查。
+- **真实灰度差异**：稳定版运行 Planner/Implementer/Verifier；灰度版额外启用 Reviewer。`workflow_version` 直接决定是否执行 Reviewer 分支，并由成功率、失败率和循环率触发回滚。
+- **CI 发布门禁**：GitHub Actions 自动运行 22 项测试、知识图谱报告和 Windows 桌面构建。
+- **多会话并发**：前端按会话维护独立流状态和审批；后端默认允许 4 个不同会话并发，同一会话保持互斥，不同会话的 Bash 可并发。
+- **会话 Git worktree 隔离**：每个会话自动创建独立 `agent/session-*` 分支和 worktree；起始代码取当前 workspace 快照并提交为会话基线，Bash、知识图谱、验证、快照和回滚全部指向所属 worktree；删除会话时清理对应 worktree 和分支。
+- **持久化生命周期**：LangGraph 图状态使用 SQLite Checkpointer，审批、todo、验证和修复记录可跨重启保留。
 - **运行治理**：全局并发任务数、单会话互斥、Bash 会话上限、空闲回收和进程树清理。
 - **成本治理**：会话 Token 和每日成本预算；达到 80% 切换降级模型，达到上限安全停止。
 - **结构化可观测性**：本地记录任务、工具、审批、审计和告警，暴露 `/api/metrics`。
+- **项目知识图谱**：为仓库建立符号、调用、接口、工具、数据库、外部依赖与测试覆盖图，支持影响分析和证据回溯。
 - **灰度与回滚**：按会话哈希进行稳定版本/灰度版本分配；成功率、崩溃率和循环率恶化时自动回退。
 - **长期记忆**：从对话中提取用户偏好、事实和事件，并通过 SQLite FTS5 + 向量检索召回。
 - **会话管理**：支持多会话、历史记录、会话删除和待审批状态提示。
@@ -204,6 +249,7 @@ EMBEDDING_API_KEY=your_embedding_api_key
 | `LLM_API_KEY` | 空 | LLM API Key |
 | `LLM_BASE_URL` | `https://api.deepseek.com` | Chat Completions API 地址 |
 | `LLM_MODEL` | `deepseek-chat` | 主模型 |
+| `LLM_MAX_TOKENS` | `8192` | 单次模型输出上限；大型多文件任务可按模型能力提高 |
 | `LLM_FALLBACK_MODEL` | 空 | 熔断或预算阈值触发的降级模型 |
 | `LLM_SESSION_TOKEN_BUDGET` | `200000` | 单会话 24 小时 Token 预算 |
 | `LLM_DAILY_COST_BUDGET_USD` | `5.0` | 全球每日成本预算 |
@@ -222,11 +268,17 @@ EMBEDDING_API_KEY=your_embedding_api_key
 | `BASH_EXECUTABLE` | 空 | Git Bash 路径；留空自动检测或使用桌面版内置路径 |
 | `BASH_TIMEOUT` | `60` | 单次 Bash 调用最大秒数 |
 | `BASH_OUTPUT_MAX_BYTES` | `32000` | 每次 stdout/stderr 保留字节数 |
+| `BASH_BATCH_MAX_FILES` | `40` | 单次结构化 Bash 调用最多写入的文件数 |
+| `BASH_BATCH_MAX_CHARS` | `200000` | 单次结构化 Bash 调用最多提交的正文字符数 |
 | `BASH_SESSION_IDLE_SECONDS` | `600` | 持久 Shell 空闲回收时间 |
 | `MAX_BASH_SESSIONS` | `4` | 同时保留的持久 Shell 数 |
 | `MAX_PARALLEL_TOOLS` | `4` | 一组并行工具调用的最大并发数 |
-| `MAX_CONCURRENT_TASKS` | `2` | 全局并行 Agent 任务数 |
-| `MAX_TOOL_ROUNDS` | `12` | 单次用户请求的最大工具轮数 |
+| `MAX_CONCURRENT_TASKS` | `4` | 全局并行 Agent 会话任务数 |
+| `AGENT_MAX_ROUNDS` | `32` | 单次大型任务的最大工具轮数；重复调用和 Token 预算仍独立限制 |
+| `MULTI_AGENT_ENABLED` | `true` | 启用 Planner / Implementer / Verifier 多角色流程 |
+| `REVIEW_AGENT_ENABLED` | `true` | 启用 Reviewer/Security Agent 能力 |
+| `REVIEW_ONLY_IN_CANARY` | `true` | Reviewer 只在灰度版本执行，形成可验证行为差异 |
+| `MAX_REPAIR_PLANNER_ATTEMPTS` | `3` | Verifier 失败后允许进入 Repair Planner 的最大次数 |
 | `LOOP_REPEAT_THRESHOLD` | `3` | 相同工具调用达到多少次后阻断 |
 | `MAX_READ_FILES` | `50` | 单次批量读取最大文件数 |
 | `MAX_READ_CHARS_PER_CALL` | `100000` | 单次批量读取最大字符数 |
@@ -235,7 +287,7 @@ EMBEDDING_API_KEY=your_embedding_api_key
 | `TOOL_OUTPUT_MAX_CHARS` | `6000` | 工具输出最大保留字符数 |
 | `CIRCUIT_BREAKER_THRESHOLD` | `5` | 连续临时失败多少次后开启熔断 |
 | `CIRCUIT_BREAKER_COOLDOWN` | `60` | 熔断冷却时间（秒） |
-| `WORKFLOW_VERSION` | `v1.2.0-guarded` | 稳定工作流版本 |
+| `WORKFLOW_VERSION` | `v1.3.0-project-intelligence` | 稳定工作流版本 |
 | `CANARY_VERSION` | 空 | 灰度版本标签，留空关闭 |
 | `CANARY_PERCENT` | `0` | 按会话哈希分配的灰度比例 |
 
@@ -258,8 +310,11 @@ LANGSMITH_PROJECT=coding-agent
 |---|---|
 | `todo_write` | 创建或更新任务依赖图，返回拓扑执行波次 |
 | `todo_read` | 读取当前会话任务计划 |
-| `bash_exec` | 在持久 Git Bash 中执行批量脚本和代码修改 |
+| `bash_exec` | 在持久 Git Bash 中执行脚本，或通过 `files` 数组一次批量写入多个完整文件 |
 | `bash_reset` | 关闭当前会话的持久 Shell |
+| `workspace_snapshot` | 手动创建 workspace 源码快照 |
+| `workspace_rollback` | 经人工审批恢复指定快照 |
+| `request_verification` | 将 todo 交给独立 Verifier 执行验证计划 |
 | `read_file` | 读取文件内容 |
 | `read_files` | 一次读取多个文件及 SHA256 |
 | `list_files` | 列出 workspace 文件 |
@@ -298,7 +353,7 @@ Bash 和 `run_file` 在命中风险策略后调用 LangGraph `interrupt()`。Bas
 
 `rm`、`rmdir`、`find -delete`、`git clean/reset --hard`、解释器/测试执行、网络访问和 workspace 外路径会进入审批；管理员提权命令直接拒绝。前端通过 `Command(resume=...)` 提交批准或拒绝结果。
 
-审批状态在当前后端进程运行期间按会话恢复；审批和审计事件会持久化到 SQLite，但后端重启后未完成的 LangGraph 中断仍不会自动恢复。
+LangGraph 使用 SQLite Checkpointer 保存图状态；审批、todo 修订和验证结果均持久化，后端重启后仍可按同一会话恢复。Git Bash 进程本身不跨重启保留，恢复执行时会重建 Shell。
 
 ## 长期记忆
 
@@ -355,13 +410,21 @@ dist/CodingAgent-Windows-x64.zip
 | `GET` | `/api/sessions` | 获取会话列表 |
 | `POST` | `/api/sessions` | 创建会话 |
 | `GET` | `/api/sessions/{id}/messages` | 获取历史消息 |
+| `GET` | `/api/sessions/{id}/workspace` | 获取或创建会话独立 Git worktree |
 | `GET` | `/api/sessions/{id}/approval` | 查询待审批状态 |
 | `GET` | `/api/metrics` | 获取本地任务、工具和告警聚合指标 |
+| `POST` | `/api/knowledge/index` | 增量建立或刷新项目知识图谱 |
+| `GET` | `/api/knowledge/status` | 查询知识图谱状态和最近一次索引运行 |
+| `GET` | `/api/knowledge/search` | 检索代码与系统节点 |
+| `GET` | `/api/knowledge/impact` | 分析修改影响范围和相关测试 |
+| `GET` | `/api/knowledge/trace` | 追踪接口、调用和依赖链 |
+| `GET` | `/api/knowledge/architecture` | 获取组件、接口、工具和数据库架构摘要 |
+| `GET` | `/api/knowledge/nodes/{id}` | 查看节点详情、证据及出入边 |
 | `POST` | `/api/tasks/{id}/cancel` | 停止 Shell/进程并清理当前图检查点 |
 | `POST` | `/api/bash/{id}/reset` | 关闭会话的持久 Git Bash |
 | `DELETE` | `/api/sessions/{id}` | 删除会话及关联数据 |
 
-SSE 事件类型包括 `text`、`tool_end`、`interrupt`、`limit`、`error` 和 `done`。
+SSE 事件类型包括 `text`、`tool_end`、`verification`、`interrupt`、`limit`、`error` 和 `done`。
 
 ## 项目结构
 
@@ -372,9 +435,11 @@ SSE 事件类型包括 `text`、`tool_end`、`interrupt`、`limit`、`error` 和
 │   └── preload.js              受控 IPC 接口
 ├── src/app/
 │   ├── api/                    FastAPI、SSE、设置和前端页面
+│   ├── agents/                 Planner、Verifier、Repair Planner 和 Reviewer
 │   ├── db/                     SQLite 连接与 schema
 │   ├── graph/                  LangGraph、todo 依赖图和循环保护
 │   ├── llm/                    LLM、预算、降级、熔断和调用记录
+│   ├── knowledge/              项目知识图谱、增量索引、查询和 CLI
 │   ├── memory/                 长期记忆提取、检索和冲突消解
 │   ├── runtime/                全局并发和会话容量管理
 │   ├── security.py             Bash 风险分级与审批哈希
@@ -384,6 +449,9 @@ SSE 事件类型包括 `text`、`tool_end`、`interrupt`、`limit`、`error` 和
 │   ├── benchmark.py            两轮故障注入基准
 │   ├── benchmark_report.json   原始指标与 360 条运行明细
 │   └── report.md               可直接阅读的指标报告
+├── .github/workflows/
+│   ├── ci.yml                  测试、知识图谱门禁和桌面构建
+│   └── release.yml             标签构建、校验和与 GitHub Release
 ├── scripts/build-desktop.ps1   Windows 便携版构建脚本
 ├── packaging/                  桌面版说明与快捷方式脚本
 └── tests/                      自动化回归测试与历史集成脚本
@@ -413,6 +481,33 @@ npm run benchmark
 | 瞬时故障恢复率 | 0.0% | 100.0% |
 | 高风险操作拦截率 | 0.0% | 100.0% |
 
+## CI/CD
+
+CI 在 Pull Request 和功能/发布分支推送时执行：
+
+1. 固定依赖安装 `uv sync --frozen` 和 `npm ci`。
+2. 23 项 Python 回归测试。
+3. 前端 JavaScript 语法检查。
+4. 知识图谱报告和证据覆盖门禁。
+5. Windows 桌面构建。
+6. 打包后的 FastAPI、SQLite Checkpointer、内置 Git Bash 和 ZIP 完整性 smoke。
+
+CD 由 `v*.*.*` 标签触发：
+
+1. 校验标签、`package.json` 与 `pyproject.toml` 版本一致。
+2. 重新执行完整 CI。
+3. 构建 `CodingAgent-v<version>-Windows-x64.zip`。
+4. 生成 SHA256 校验文件。
+5. 自动创建 GitHub Release 并上传 ZIP、校验和和知识图谱报告。
+
+本地执行同一套门禁：
+
+```powershell
+npm run test:ci
+npm run build:desktop
+npm run smoke:desktop
+```
+
 ## 安全说明
 
 - Bash 风险检查是策略层防护，不等同于操作系统安全沙箱。
@@ -425,16 +520,15 @@ npm run benchmark
 ## 已知限制
 
 - 当前桌面构建主要面向 Windows，尚未提供签名安装器。
-- LangGraph 使用 `MemorySaver`，未完成的审批状态不会跨后端进程持久化。
+- 审批与图状态可跨重启持久化，但重启前的 Bash 进程、临时环境变量和后台任务不能恢复。
 - Git Bash 使用当前 Windows 用户权限，不是生产级安全沙箱。
 - 两轮指标来自离线故障注入基准，不是线上 LLM 生产流量。
-- 已有自动化回归脚本，但尚未配置 GitHub Actions CI 矩阵。
+- 自动发布当前使用未签名 Windows 便携包，尚未接入代码签名和桌面自动更新。
 - 桌面版暂未配置代码签名，Windows SmartScreen 可能显示“未知发布者”。
 
 ## Roadmap
 
-- 增加自动化测试与 GitHub Actions CI。
-- 使用持久化 checkpointer 保存审批状态。
+- 增加跨重启的 Shell 元数据恢复和后台任务对账。
 - 提供签名安装器和自动更新。
 - 支持更多模型提供商与本地模型。
 

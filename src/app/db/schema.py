@@ -152,9 +152,203 @@ def create_all_tables(db: sqlite3.Connection) -> None:
             acknowledged    INTEGER DEFAULT 0,
             created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
         );
+
+        -- 项目知识图谱：项目、文件、节点、关系和可追溯证据
+        CREATE TABLE IF NOT EXISTS kg_projects (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            root_path           TEXT NOT NULL UNIQUE,
+            name                TEXT NOT NULL,
+            repo_revision       TEXT,
+            repo_dirty          INTEGER DEFAULT 0,
+            schema_version      INTEGER NOT NULL DEFAULT 1,
+            extractor_version   TEXT,
+            status              TEXT NOT NULL DEFAULT 'never',
+            file_count          INTEGER NOT NULL DEFAULT 0,
+            node_count          INTEGER NOT NULL DEFAULT 0,
+            edge_count          INTEGER NOT NULL DEFAULT 0,
+            last_indexed_at     DATETIME,
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at          DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS kg_files (
+            project_id          INTEGER NOT NULL,
+            path                TEXT NOT NULL,
+            language            TEXT NOT NULL,
+            sha256              TEXT NOT NULL,
+            size_bytes          INTEGER NOT NULL DEFAULT 0,
+            extractor_version   TEXT,
+            indexed_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            status              TEXT NOT NULL DEFAULT 'indexed',
+            error_text          TEXT,
+            PRIMARY KEY (project_id, path)
+        );
+
+        CREATE TABLE IF NOT EXISTS kg_nodes (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id          INTEGER NOT NULL,
+            stable_key          TEXT NOT NULL,
+            kind                TEXT NOT NULL,
+            name                TEXT NOT NULL,
+            qualified_name      TEXT,
+            file_path           TEXT,
+            line_start          INTEGER,
+            line_end            INTEGER,
+            language            TEXT,
+            properties_json     TEXT NOT NULL DEFAULT '{}',
+            updated_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(project_id, stable_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_kg_nodes_project_kind
+            ON kg_nodes(project_id, kind);
+        CREATE INDEX IF NOT EXISTS idx_kg_nodes_file
+            ON kg_nodes(project_id, file_path);
+
+        CREATE TABLE IF NOT EXISTS kg_edges (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id          INTEGER NOT NULL,
+            source_id           INTEGER NOT NULL,
+            target_id           INTEGER NOT NULL,
+            kind                TEXT NOT NULL,
+            confidence          REAL NOT NULL DEFAULT 1.0,
+            properties_json     TEXT NOT NULL DEFAULT '{}',
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_kg_edges_source
+            ON kg_edges(project_id, source_id, kind);
+        CREATE INDEX IF NOT EXISTS idx_kg_edges_target
+            ON kg_edges(project_id, target_id, kind);
+
+        CREATE TABLE IF NOT EXISTS kg_evidence (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id          INTEGER NOT NULL,
+            subject_type        TEXT NOT NULL,
+            subject_id          INTEGER NOT NULL,
+            file_path           TEXT NOT NULL,
+            line_start          INTEGER,
+            line_end            INTEGER,
+            snippet             TEXT,
+            extractor           TEXT NOT NULL,
+            confidence          REAL NOT NULL DEFAULT 1.0,
+            content_hash        TEXT,
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_kg_evidence_subject
+            ON kg_evidence(project_id, subject_type, subject_id);
+
+        CREATE TABLE IF NOT EXISTS kg_index_runs (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id          INTEGER NOT NULL,
+            mode                TEXT NOT NULL,
+            status              TEXT NOT NULL,
+            started_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            finished_at         DATETIME,
+            scanned_files       INTEGER DEFAULT 0,
+            changed_files       INTEGER DEFAULT 0,
+            deleted_files       INTEGER DEFAULT 0,
+            unchanged_files     INTEGER DEFAULT 0,
+            node_count          INTEGER DEFAULT 0,
+            edge_count          INTEGER DEFAULT 0,
+            errors_json         TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS idx_kg_runs_project
+            ON kg_index_runs(project_id, started_at);
+
+        CREATE TABLE IF NOT EXISTS agent_plan_revisions (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id          TEXT NOT NULL,
+            run_id              TEXT,
+            version             INTEGER NOT NULL,
+            reason              TEXT NOT NULL DEFAULT 'initial',
+            plan_sha256         TEXT NOT NULL,
+            items_json          TEXT NOT NULL,
+            waves_json          TEXT NOT NULL,
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_plan_revisions_session
+            ON agent_plan_revisions(session_id, version);
+
+        CREATE TABLE IF NOT EXISTS verification_runs (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id          TEXT NOT NULL,
+            run_id              TEXT,
+            todo_id             TEXT NOT NULL,
+            command             TEXT NOT NULL,
+            command_hash        TEXT NOT NULL,
+            code_hash           TEXT NOT NULL DEFAULT '',
+            status              TEXT NOT NULL,
+            exit_code           INTEGER,
+            duration_ms         INTEGER DEFAULT 0,
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session_id, todo_id, command_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_verification_todo
+            ON verification_runs(session_id, todo_id);
+
+        CREATE TABLE IF NOT EXISTS workspace_snapshots (
+            id                  TEXT PRIMARY KEY,
+            session_id          TEXT,
+            run_id              TEXT,
+            todo_id             TEXT,
+            label               TEXT NOT NULL,
+            root_path           TEXT NOT NULL,
+            snapshot_path       TEXT NOT NULL,
+            file_count          INTEGER NOT NULL DEFAULT 0,
+            total_bytes         INTEGER NOT NULL DEFAULT 0,
+            manifest_json       TEXT NOT NULL,
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS repair_attempts (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id          TEXT,
+            run_id              TEXT,
+            todo_id             TEXT,
+            failure_signature   TEXT NOT NULL,
+            hypothesis          TEXT,
+            snapshot_id         TEXT,
+            status              TEXT NOT NULL,
+            verification_id     INTEGER,
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            finished_at         DATETIME
+        );
+
+        CREATE TABLE IF NOT EXISTS session_workspaces (
+            session_id          TEXT PRIMARY KEY,
+            base_workspace      TEXT NOT NULL,
+            worktree_path       TEXT NOT NULL UNIQUE,
+            branch_name         TEXT NOT NULL UNIQUE,
+            base_revision       TEXT,
+            status              TEXT NOT NULL DEFAULT 'ready',
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            last_used_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
     """)
 
-    # Lightweight migration for databases created by v1.1.
+    db.executescript("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS kg_nodes_fts USING fts5(
+            project_id UNINDEXED,
+            node_id UNINDEXED,
+            stable_key,
+            name,
+            qualified_name,
+            file_path,
+            properties_text,
+            tokenize='unicode61'
+        );
+    """)
+
+    # Lightweight migrations for databases created by older releases.
+    verification_columns = {
+        row[1]
+        for row in db.execute("PRAGMA table_info(verification_runs)").fetchall()
+    }
+    if verification_columns and "code_hash" not in verification_columns:
+        db.execute(
+            "ALTER TABLE verification_runs ADD COLUMN code_hash TEXT NOT NULL DEFAULT ''"
+        )
+
     llm_columns = {
         row[1] for row in db.execute("PRAGMA table_info(llm_calls)").fetchall()
     }

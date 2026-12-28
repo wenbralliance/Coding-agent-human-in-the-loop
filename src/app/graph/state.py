@@ -24,3 +24,13 @@ class AgentState(TypedDict):
     loop_detected: bool
     loop_recovery_count: int
     termination_reason: str
+    is_continuation: bool
+    context_pack: dict
+    verification_todo_id: str
+    verification_status: str
+    verification_result: dict
+    repair_attempts: int
+    review_status: str
+    review_attempts: int
+    review_findings: list
+    repair_hypothesis: dict

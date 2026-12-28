@@ -1,10 +1,15 @@
 param(
-    [string]$PackageName = "CodingAgent-v1.2.0-Windows-x64"
+    [string]$PackageName = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not $PackageName) {
+    $packageMetadata = Get-Content -LiteralPath (Join-Path $projectRoot "package.json") -Raw -Encoding utf8 |
+        ConvertFrom-Json
+    $PackageName = "CodingAgent-v$($packageMetadata.version)-Windows-x64"
+}
 $distRoot = Join-Path $projectRoot "dist"
 $packageDir = Join-Path $distRoot $PackageName
 $zipPath = Join-Path $distRoot "$PackageName.zip"

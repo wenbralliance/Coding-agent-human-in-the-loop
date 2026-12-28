@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.config import APP_HOME, settings
 from app.tools.base import tool
+from app.tools.process_manager import get_current_session
 
 
 PROJECT_ROOT = APP_HOME
@@ -13,6 +14,13 @@ PROJECT_ROOT = APP_HOME
 
 def get_workspace_dir() -> Path:
     """Return the configured workspace and create it when needed."""
+    session_id = get_current_session()
+    if session_id:
+        from app.runtime.session_workspace import session_workspaces
+
+        isolated = session_workspaces.path_for(session_id)
+        if isolated is not None:
+            return isolated
     configured = Path(settings.WORKSPACE_PATH)
     target = configured if configured.is_absolute() else PROJECT_ROOT / configured
     target.mkdir(parents=True, exist_ok=True)

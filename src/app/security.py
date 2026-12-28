@@ -253,8 +253,16 @@ def assess_bash_command(command: str, cwd: Path, workspace: Path) -> CommandAsse
         "echo",
         "test",
     }
+    write_commands = {"touch", "mkdir", "cp", "mv", "tee", "patch", "install"}
     words = _first_words(command)
-    recognized = safe_commands | blocked_commands | destructive_commands | execution_commands | network_commands
+    recognized = (
+        safe_commands
+        | write_commands
+        | blocked_commands
+        | destructive_commands
+        | execution_commands
+        | network_commands
+    )
     unknown = {word for word in words if word and word not in recognized}
     if unknown:
         findings.append(
