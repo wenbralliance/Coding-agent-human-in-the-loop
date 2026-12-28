@@ -19,6 +19,8 @@ def route_after_agent(state: AgentState) -> str:
     if getattr(last_msg, "tool_calls", None):
         if int(state.get("tool_rounds", 0)) >= settings.AGENT_MAX_ROUNDS:
             return "limit"
+        if int(state.get("total_tool_rounds", 0)) >= settings.AGENT_MAX_TOTAL_ROUNDS:
+            return "limit"
         return "tools"
 
     if (
@@ -31,7 +33,7 @@ def route_after_agent(state: AgentState) -> str:
 
 
 def route_after_tools(state: AgentState) -> str:
-    if state.get("termination_reason") == "loop_detected":
+    if state.get("termination_reason") in {"loop_detected", "no_progress"}:
         return "limit"
     if state.get("verification_todo_id"):
         return "verify"

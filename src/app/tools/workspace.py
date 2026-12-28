@@ -7,6 +7,7 @@ import json
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
+from app.config import settings
 from app.observability import (
     approval_pending_seconds,
     record_approval_decision,
@@ -44,7 +45,7 @@ class WorkspaceRollbackArgs(BaseModel):
 
 @tool(
     WorkspaceRollbackArgs,
-    "将 workspace 恢复到指定快照，删除该快照之后新增的源码文件。执行前必须人工批准。",
+    "将 workspace 恢复到指定快照，删除该快照之后新增的源码文件。默认需要人工批准，全部自动模式除外。",
     timeout=180,
 )
 async def workspace_rollback(snapshot_id: str) -> str:
@@ -57,53 +58,58 @@ async def workspace_rollback(snapshot_id: str) -> str:
     approval_id = hashlib.sha256(
         f"workspace_rollback\0{snapshot_id}".encode("utf-8")
     ).hexdigest()[:24]
-    record_approval_pending(
-        approval_id=approval_id,
-        tool_name="workspace_rollback",
-        action_hash=approval_id,
-        risk_level="critical",
-    )
-    response = interrupt(
-        {
-            "type": "workspace_rollback",
-            "tool": "workspace_rollback",
-            "snapshot_id": snapshot_id,
-            "filename": snapshot_id,
-            "code": (
-                f"恢复 {snapshot['file_count']} 个文件到快照 "
-                f"{snapshot['created_at']}，并删除快照后新增的源码文件。"
-            ),
-            "risk_level": "critical",
-            "approval_id": approval_id,
-            "findings": [
-                {
-                    "code": "workspace_rollback",
-                    "level": "critical",
-                    "message": "该操作会覆盖当前源码并删除新增源码文件。",
-                }
-            ],
-        }
-    )
-    decision = response.get("action") if isinstance(response, dict) else "reject"
-    elapsed = approval_pending_seconds(approval_id)
-    record_approval_decision(
-        approval_id=approval_id,
-        tool_name="workspace_rollback",
-        action_hash=approval_id,
-        risk_level="critical",
-        decision="approved" if decision == "approve" else "rejected",
-        wait_seconds=elapsed,
-    )
-    if decision != "approve":
-        return json.dumps(
-            {"status": "rejected", "snapshot_id": snapshot_id},
-            ensure_ascii=False,
+    if settings.PERMISSION_MODE == "full":
+        decision = "approve"
+        decision_label = "automatic_policy:full"
+    else:
+        record_approval_pending(
+            approval_id=approval_id,
+            tool_name="workspace_rollback",
+            action_hash=approval_id,
+            risk_level="critical",
         )
+        response = interrupt(
+            {
+                "type": "workspace_rollback",
+                "tool": "workspace_rollback",
+                "snapshot_id": snapshot_id,
+                "filename": snapshot_id,
+                "code": (
+                    f"恢复 {snapshot['file_count']} 个文件到快照 "
+                    f"{snapshot['created_at']}，并删除快照后新增的源码文件。"
+                ),
+                "risk_level": "critical",
+                "approval_id": approval_id,
+                "findings": [
+                    {
+                        "code": "workspace_rollback",
+                        "level": "critical",
+                        "message": "该操作会覆盖当前源码并删除新增源码文件。",
+                    }
+                ],
+            }
+        )
+        decision = response.get("action") if isinstance(response, dict) else "reject"
+        elapsed = approval_pending_seconds(approval_id)
+        record_approval_decision(
+            approval_id=approval_id,
+            tool_name="workspace_rollback",
+            action_hash=approval_id,
+            risk_level="critical",
+            decision="approved" if decision == "approve" else "rejected",
+            wait_seconds=elapsed,
+        )
+        if decision != "approve":
+            return json.dumps(
+                {"status": "rejected", "snapshot_id": snapshot_id},
+                ensure_ascii=False,
+            )
+        decision_label = "approved"
     result = await asyncio.to_thread(workspace_snapshots.restore, snapshot_id)
     record_audit(
         action="workspace_rollback",
         resource=str(snapshot["root_path"]),
-        decision="approved",
+        decision=decision_label,
         detail={
             "snapshot_id": snapshot_id,
             "restored": len(result["restored_files"]),

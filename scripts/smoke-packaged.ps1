@@ -37,6 +37,8 @@ try {
     $env:PYTHONPATH = "$backendSrc;$sitePackages"
     $env:LANGSMITH_TRACING = "false"
     $code = @'
+import os
+from pathlib import Path
 from fastapi.testclient import TestClient
 from app.api.main import app
 
@@ -46,6 +48,10 @@ with TestClient(app) as client:
     health = response.json()
     assert health["bash"]["available"] is True, health
     assert health["checkpoint"]["backend"] == "sqlite", health
+    assert health["checkpoint"]["dedicated"] is True, health
+    data_dir = Path(os.environ["CODING_AGENT_HOME"]) / "data"
+    assert (data_dir / "coding_agent.db").is_file(), data_dir
+    assert (data_dir / "checkpoints.db").is_file(), data_dir
     print("health=", response.status_code, "version=", health["version"], "bash=", health["bash"]["available"])
 '@
     & $python -c $code

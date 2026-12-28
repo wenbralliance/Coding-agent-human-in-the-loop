@@ -13,6 +13,10 @@ class AgentState(TypedDict):
     user_input: str
     # 当前用户请求已经执行的工具轮数
     tool_rounds: int
+    # 所有带工具调用的轮数（含 todo 记账与预拦截轮次）
+    total_tool_rounds: int
+    # 连续未产生文件修改、计划更新或验证进展的工作轮数
+    no_progress_rounds: int
     # 当前用户请求已经提交的批量编辑次数和操作数
     edit_batches: int
     edit_operations: int

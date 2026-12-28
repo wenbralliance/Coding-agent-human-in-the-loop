@@ -8,13 +8,16 @@ from app.config import APP_HOME, settings
 PROJECT_ROOT = APP_HOME
 
 
-def get_db() -> sqlite3.Connection:
-    # 1. 组合路径
-    db_path = Path(settings.DB_PATH)
-
-    # 如果是相对路径，拼到项目根上
+def resolve_database_path(configured_path: str | Path) -> Path:
+    db_path = Path(configured_path).expanduser()
     if not db_path.is_absolute():
         db_path = PROJECT_ROOT / db_path
+    return db_path.resolve()
+
+
+def get_db() -> sqlite3.Connection:
+    # 1. 组合路径
+    db_path = resolve_database_path(settings.DB_PATH)
 
     # 2. 确保目录存在
     db_path.parent.mkdir(parents=True, exist_ok=True)

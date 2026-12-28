@@ -1,40 +1,40 @@
 {
-  "generated_at": "2026-12-28T12:54:08.661759+00:00",
+  "generated_at": "2026-12-28T14:29:42.739573+00:00",
   "root": "C:\\Users\\文肇乐\\Desktop\\Coding Agent",
   "index": {
-    "scanned_files": 107,
-    "node_count": 764,
-    "edge_count": 2550,
+    "scanned_files": 108,
+    "node_count": 830,
+    "edge_count": 2883,
     "node_evidence_coverage": 1.0,
     "edge_evidence_coverage": 1.0,
     "incremental_changed_files": 0,
-    "incremental_unchanged_files": 107,
-    "duration_ms": 937
+    "incremental_unchanged_files": 108,
+    "duration_ms": 1047
   },
   "node_counts": {
     "component": 18,
     "config": 7,
-    "db_table": 22,
-    "endpoint": 24,
+    "db_table": 25,
+    "endpoint": 25,
     "external_package": 14,
-    "file": 100,
+    "file": 101,
     "project": 1,
-    "stdlib_module": 34,
-    "symbol": 499,
-    "test": 25,
+    "stdlib_module": 35,
+    "symbol": 541,
+    "test": 43,
     "tool": 20
   },
   "edge_counts": {
-    "calls": 915,
-    "defines": 568,
-    "imports": 516,
-    "accesses_table": 144,
-    "covers": 127,
-    "contains": 125,
+    "calls": 1037,
+    "defines": 629,
+    "imports": 542,
+    "covers": 218,
+    "accesses_table": 154,
+    "contains": 126,
     "depends_on": 64,
-    "targets": 25,
-    "routes_to": 24,
-    "defines_table": 22,
+    "targets": 43,
+    "defines_table": 25,
+    "routes_to": 25,
     "implemented_by": 20
   },
   "components": [
@@ -57,7 +57,7 @@
     "src",
     "tests"
   ],
-  "endpoint_count": 24,
+  "endpoint_count": 25,
   "services": [],
   "tool_names": [
     "analyze_code",
@@ -86,6 +86,8 @@
     "alert_events",
     "approval_events",
     "audit_events",
+    "checkpoint_migrations",
+    "checkpoints",
     "kg_edges",
     "kg_evidence",
     "kg_files",
@@ -103,7 +105,8 @@
     "task_runs",
     "tool_call_events",
     "verification_runs",
-    "workspace_snapshots"
+    "workspace_snapshots",
+    "writes"
   ],
   "external_packages": [
     "aiosqlite",
@@ -123,15 +126,14 @@
   ],
   "sample_impact": {
     "query": "bash_exec",
-    "risk": "medium",
+    "risk": "low",
     "counts": {
-      "symbol": 7,
-      "tool": 1,
-      "test": 2
+      "symbol": 3,
+      "test": 1,
+      "tool": 1
     },
     "impacted_tests": [
-      "test_repeated_tool_signature_stops_at_threshold",
-      "test_todo_is_required_before_other_tools"
+      "test_bash_exec_invalid_parameters_are_rejected_before_execution"
     ]
   },
   "checks": {

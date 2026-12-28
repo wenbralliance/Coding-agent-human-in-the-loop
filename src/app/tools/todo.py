@@ -10,6 +10,7 @@ from app.graph.todo import (
     todo_registry,
     validate_todo_items,
 )
+from app.runtime.verification import verification_gate
 from app.tools.base import tool
 from app.tools.process_manager import get_current_session
 
@@ -26,11 +27,35 @@ def todo_write(items: list[TodoItem], reason: str = "initial") -> str:
     ]
     validate_todo_items(normalized_items)
     session_id = get_current_session() or "unknown"
-    version = todo_registry.set(session_id, normalized_items, reason=reason)
-    return json.dumps(
-        todo_payload(normalized_items, version=version, reason=reason),
-        ensure_ascii=False,
-    )
+    prepared_items: list[TodoItem] = []
+    verification_pending: list[str] = []
+    for item in normalized_items:
+        if item.status == "completed":
+            gate = verification_gate(session_id, item)
+            if not gate["passed"]:
+                verification_pending.append(item.id)
+                prepared_items.append(
+                    item.model_copy(update={"status": "in_progress"})
+                )
+                continue
+        prepared_items.append(item)
+    version = todo_registry.set(session_id, prepared_items, reason=reason)
+    payload = todo_payload(prepared_items, version=version, reason=reason)
+    if verification_pending:
+        payload.update(
+            {
+                "status": "verification_required",
+                "error_code": "VERIFICATION_REQUIRED",
+                "verification_todo_id": verification_pending[0],
+                "verification_pending": verification_pending,
+                "message": (
+                    "步骤 "
+                    + ", ".join(verification_pending)
+                    + " 尚未通过独立验证，已保持为 in_progress 并转交 Verifier。"
+                ),
+            }
+        )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @tool(TodoReadArgs, "读取当前会话的 todo_list。")

@@ -92,17 +92,44 @@
     .msg.agent .msg-avatar { background: #e5e5e5; color: #000; }
     .msg-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
     .msg-content { font-size: 15px; line-height: 1.6; color: #222; white-space: pre-wrap; word-break: break-word; min-width: 0; }
-    .msg-activity { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; }
-    .msg-activity[hidden] { display: none; }
-    .tool-status {
-        display: flex; align-items: flex-start; gap: 8px; max-width: 100%;
-        padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px;
-        background: var(--sidebar); color: #555; font-size: 12px; line-height: 1.5;
+    .msg-activity {
+        position: relative; display: flex; flex-direction: column; align-items: stretch;
+        gap: 0; width: 100%; padding-left: 2px; color: #6b7280; font-size: 13px;
     }
-    .tool-status-icon { flex-shrink: 0; color: #0d9f6e; font-weight: 700; }
-    .tool-status-text { min-width: 0; word-break: break-word; }
-    .tool-status.error { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
-    .tool-status.error .tool-status-icon { color: #dc2626; }
+    .msg-activity::before {
+        content: ""; position: absolute; left: 10px; top: 30px; bottom: 10px;
+        width: 1px; background: #e5e7eb;
+    }
+    .msg-activity[hidden] { display: none; }
+    .msg-activity-header {
+        position: relative; z-index: 1; display: flex; align-items: center; gap: 6px;
+        padding: 2px 0 8px; color: #6b7280; font-size: 14px;
+    }
+    .activity-chevron { font-size: 13px; color: #8b919b; }
+    .tool-status {
+        position: relative; z-index: 1; display: flex; align-items: flex-start; gap: 10px;
+        max-width: 100%; padding: 5px 0; border: 0; background: transparent;
+        color: #6b7280; font-size: 13px; line-height: 1.55;
+    }
+    .tool-status-icon {
+        position: relative; z-index: 2; flex: 0 0 17px; width: 17px; height: 17px;
+        display: inline-flex; align-items: center; justify-content: center;
+        margin-top: 2px; background: #fff; color: #8b919b; font-size: 14px;
+        font-weight: 400;
+    }
+    .run-icon {
+        width: 16px; height: 16px; border: 1.5px solid #9aa0a8; border-radius: 3px;
+        font-size: 8px; font-weight: 700; letter-spacing: -1px; line-height: 13px;
+    }
+    .tool-status-text {
+        min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis;
+        white-space: nowrap; color: #6b7280;
+    }
+    .file-link { color: #6b7280; text-decoration: underline dotted #9ca3af; text-underline-offset: 3px; }
+    .file-add { color: #16a34a; margin-left: 5px; }
+    .file-del { color: #dc2626; margin-left: 4px; }
+    .tool-status.error .tool-status-text,
+    .tool-status.error .tool-status-icon { color: #b91c1c; }
     .msg.error .msg-content { color: #d93025; }
 
     /* 底部输入区 */
@@ -118,6 +145,12 @@
         overflow-y: hidden;
     }
     .input-footer { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; background: #fafafa; border-top: 1px solid var(--border);}
+    .input-actions { display: flex; align-items: center; gap: 8px; }
+    .btn-sync-workspace {
+        border: 1px solid #ccc; background: #fff; color: #444;
+        border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    }
+    .btn-sync-workspace:disabled { opacity: 0.55; cursor: not-allowed; }
     .btn-send { width: 32px; height: 32px; border-radius: 50%; background: #ccc; color: #fff; border: none; display: flex; align-items: center; justify-content: center; transition: background 0.2s; }
     .btn-send.active { background: var(--accent); cursor: pointer; }
 
@@ -127,6 +160,8 @@
     .form-group { margin-bottom: 16px; margin-top: 16px;}
     .form-group label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 500;}
     .form-group input { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 6px; outline: none;}
+    .form-group select { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 6px; outline: none; background: #fff; }
+    .settings-hint { margin-top: 6px; color: #777; font-size: 12px; line-height: 1.5; }
     .form-group .checkbox-row { display: flex; align-items: center; gap: 8px; }
     .form-group .checkbox-row input { width: auto; }
     .form-group #set-langsmith-key { margin-bottom: 8px; }
@@ -258,7 +293,10 @@
                 <textarea id="user-input" placeholder="Do anything..."></textarea>
                 <div class="input-footer">
                     <span style="font-size:13px; color:#666;">🤖 Coding Agent</span>
-                    <button id="send-btn" class="btn-send" onclick="sendMessage()">↑</button>
+                    <div class="input-actions">
+                        <button id="sync-workspace-btn" class="btn-sync-workspace" onclick="applySessionWorkspace()" title="将当前会话中无冲突的修改同步回原始工作区">同步到工作区</button>
+                        <button id="send-btn" class="btn-send" onclick="sendMessage()">↑</button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -290,6 +328,15 @@
                     <input type="text" id="set-workspace" placeholder="绝对路径" style="flex: 1;">
                     <button onclick="selectWorkspaceNative()" style="padding: 0 12px; border-radius: 6px; border:1px solid #ccc; cursor:pointer;">浏览</button>
                 </div>
+            </div>
+            <div class="form-group">
+                <label for="set-permission-mode">Execution Permission Mode</label>
+                <select id="set-permission-mode">
+                    <option value="strict">严格审批（默认）</option>
+                    <option value="workspace">工作区信任（推荐大型项目）</option>
+                    <option value="full">全部自动（高风险）</option>
+                </select>
+                <div id="permission-mode-hint" class="settings-hint"></div>
             </div>
             <div class="modal-actions">
                 <button class="btn-secondary" onclick="closeSettings()">Cancel</button>
@@ -329,6 +376,17 @@
         const sessionsById = new Map();
         const pendingApprovals = new Map();
         const INPUT_MAX_HEIGHT = 160;
+        const permissionModeHints = {
+            strict: '所有高风险操作都需要人工审批。',
+            workspace: '自动批准当前会话工作区内的测试、构建、脚本执行和普通写入；删除、Git 破坏性操作、网络/依赖安装、工作区外访问和回滚仍需审批。',
+            full: '除提权、磁盘或系统控制等硬阻止命令外全部自动执行；网络、删除和工作区外访问也不再逐条询问，请谨慎使用。'
+        };
+
+        function updatePermissionModeHint() {
+            const select = document.getElementById('set-permission-mode');
+            document.getElementById('permission-mode-hint').textContent =
+                permissionModeHints[select.value] || permissionModeHints.strict;
+        }
 
         const toolLabels = {
             write_file: '写入文件',
@@ -357,16 +415,32 @@
         const runStatusLabels = {
             applied: '已应用',
             no_changes: '无变化',
-            completed: '执行完成',
+            completed: '执行成功',
+            updated: '计划已更新',
             gui_started: '窗口已启动',
-            runtime_error: '运行失败',
+            verification_requested: '已请求验证',
+            verification_required: '已转交独立验证',
+            restored: '已恢复',
+            closed: '已重置',
+            not_running: '未运行',
+            runtime_error: '命令退出非零',
             dependency_error: '依赖缺失',
             environment_error: '环境异常',
             timeout: '执行超时',
             launch_error: '启动失败',
             invalid_file: '文件无效',
             not_found: '文件不存在',
-            rejected: '已拒绝'
+            rejected: '已拒绝',
+            permission_denied: '权限被拒绝',
+            invalid_arguments: '参数校验失败',
+            tool_error: '工具异常',
+            loop_detected: '检测到循环',
+            dependency_blocked: '依赖未完成',
+            plan_required: '需要先创建计划',
+            bash_unavailable: 'Bash 不可用',
+            session_lost: 'Shell 会话丢失',
+            snapshot_failed: '快照失败',
+            blocked: '已阻止'
         };
 
         function createMessageElement(role, content = '') {
@@ -394,39 +468,223 @@
             return message;
         }
 
-        function appendToolStatus(agentDiv, toolName, resultContent = '') {
+        function summarizeCommand(command) {
+            const oneLine = String(command || '').replace(/\s+/g, ' ').trim();
+            return oneLine.length > 100 ? `${oneLine.slice(0, 100)}…` : oneLine;
+        }
+
+        function ensureActivityHeader(activity) {
+            if (activity.querySelector('.msg-activity-header')) return;
+            const header = document.createElement('div');
+            header.className = 'msg-activity-header';
+            const label = document.createElement('span');
+            label.className = 'activity-label';
+            label.textContent = '正在思考';
+            const chevron = document.createElement('span');
+            chevron.className = 'activity-chevron';
+            chevron.textContent = '⌄';
+            header.append(label, chevron);
+            activity.appendChild(header);
+        }
+
+        function appendActivityRow(activity, iconText, iconClass = '', extraClass = '') {
+            ensureActivityHeader(activity);
+            const row = document.createElement('div');
+            row.className = `tool-status${extraClass ? ` ${extraClass}` : ''}`;
+            const icon = document.createElement('span');
+            icon.className = `tool-status-icon${iconClass ? ` ${iconClass}` : ''}`;
+            icon.textContent = iconText;
+            const detail = document.createElement('span');
+            detail.className = 'tool-status-text';
+            row.append(icon, detail);
+            activity.appendChild(row);
+            activity.hidden = false;
+            return { row, detail };
+        }
+
+        function appendEditedFileRow(activity, change) {
+            const { detail } = appendActivityRow(activity, '✎', 'edit-icon');
+            detail.appendChild(document.createTextNode('已编辑 '));
+            const file = document.createElement('span');
+            file.className = 'file-link';
+            file.textContent = change.path;
+            detail.appendChild(file);
+            if (Number.isInteger(change.added) && Number.isInteger(change.deleted)) {
+                const added = document.createElement('span');
+                added.className = 'file-add';
+                added.textContent = `+${change.added}`;
+                const deleted = document.createElement('span');
+                deleted.className = 'file-del';
+                deleted.textContent = `-${change.deleted}`;
+                detail.append(added, deleted);
+            }
+            detail.title = change.path;
+        }
+
+        function appendToolStatus(agentDiv, toolName, resultContent = '', toolArgs = null) {
             const activity = agentDiv.querySelector('.msg-activity');
             const name = toolName || '未知工具';
             const label = toolLabels[name] || name;
             let resultStatus = '';
+            let resultPayload = {};
             try {
-                resultStatus = JSON.parse(resultContent).status || '';
+                const parsed = JSON.parse(resultContent);
+                if (parsed && typeof parsed === 'object') {
+                    resultPayload = parsed;
+                    resultStatus = parsed.status || '';
+                }
             } catch (error) {
                 resultStatus = '';
             }
             const failedStatuses = new Set([
                 'runtime_error', 'dependency_error', 'environment_error',
                 'timeout', 'launch_error', 'invalid_file', 'not_found',
-                'rejected'
+                'rejected', 'permission_denied', 'invalid_arguments',
+                'tool_error', 'loop_detected', 'dependency_blocked',
+                'plan_required', 'bash_unavailable', 'session_lost',
+                'snapshot_failed', 'blocked'
             ]);
+            const isFailed = failedStatuses.has(resultStatus);
+            const errorClass = isFailed ? 'error' : '';
+            const args = toolArgs && typeof toolArgs === 'object' ? toolArgs : {};
+            let statusText = runStatusLabels[resultStatus];
+            if (
+                resultStatus === 'runtime_error'
+                && Number.isInteger(resultPayload.exit_code)
+            ) {
+                statusText = `退出码 ${resultPayload.exit_code}`;
+            }
 
-            const row = document.createElement('div');
-            row.className = 'tool-status';
-            if (failedStatuses.has(resultStatus)) row.classList.add('error');
+            const fileChanges = [];
+            const seenPaths = new Set();
+            if (Array.isArray(resultPayload.file_changes)) {
+                resultPayload.file_changes.forEach(item => {
+                    if (item && item.path && !seenPaths.has(item.path)) {
+                        seenPaths.add(item.path);
+                        fileChanges.push(item);
+                    }
+                });
+            }
+            const reportedFiles = [
+                ...(Array.isArray(resultPayload.files_written) ? resultPayload.files_written : []),
+                ...(Array.isArray(resultPayload.changed_files) ? resultPayload.changed_files : [])
+            ];
+            reportedFiles.filter(Boolean).forEach(path => {
+                if (!seenPaths.has(path)) {
+                    seenPaths.add(path);
+                    fileChanges.push({ path });
+                }
+            });
 
-            const icon = document.createElement('span');
-            icon.className = 'tool-status-icon';
-            icon.textContent = failedStatuses.has(resultStatus) ? '!' : '✓';
+            if (name === 'bash_exec') {
+                const command = typeof args.command === 'string' ? args.command.trim() : '';
+                if (command) {
+                    const { detail } = appendActivityRow(activity, '>_', 'run-icon', errorClass);
+                    detail.textContent = `已运行 ${summarizeCommand(command)}`;
+                    if (isFailed && statusText) {
+                        detail.textContent += ` · ${statusText}`;
+                    }
+                    detail.title = `命令：\n${command}`;
+                }
+                fileChanges.forEach(change => appendEditedFileRow(activity, change));
+                if (!command && fileChanges.length === 0) {
+                    const { detail } = appendActivityRow(
+                        activity,
+                        isFailed ? '!' : '>_',
+                        isFailed ? '' : 'run-icon',
+                        errorClass
+                    );
+                    detail.textContent = isFailed
+                        ? `运行命令失败 · ${statusText || '执行失败'}`
+                        : '已运行 Bash 命令';
+                }
+                return;
+            }
 
-            const detail = document.createElement('span');
-            detail.className = 'tool-status-text';
+            if (name === 'read_file' && args.filename) {
+                const { detail } = appendActivityRow(activity, '▤', 'read-icon', errorClass);
+                detail.appendChild(document.createTextNode('已读取 '));
+                const file = document.createElement('span');
+                file.className = 'file-link';
+                file.textContent = args.filename;
+                detail.appendChild(file);
+                if (isFailed && statusText) detail.append(` · ${statusText}`);
+                detail.title = args.filename;
+                return;
+            }
+            if (name === 'read_files' && Array.isArray(args.paths) && args.paths.length > 0) {
+                const { detail } = appendActivityRow(activity, '▤', 'read-icon', errorClass);
+                detail.textContent = args.paths.length === 1
+                    ? `已读取 ${args.paths[0]}`
+                    : `已读取 ${args.paths.length} 个文件`;
+                detail.title = args.paths.join('\n');
+                if (isFailed && statusText) detail.textContent += ` · ${statusText}`;
+                return;
+            }
+            if (name === 'grep_content' && args.keyword) {
+                const { detail } = appendActivityRow(activity, '⌕', 'search-icon', errorClass);
+                detail.textContent = `已搜索 ${summarizeCommand(args.keyword)}`;
+                if (isFailed && statusText) detail.textContent += ` · ${statusText}`;
+                return;
+            }
+            if (name === 'list_files') {
+                const { detail } = appendActivityRow(activity, '▤', 'read-icon', errorClass);
+                detail.textContent = '已查看工作区文件';
+                if (isFailed && statusText) detail.textContent += ` · ${statusText}`;
+                return;
+            }
+            if (name === 'knowledge_search' || name === 'knowledge_impact' || name === 'knowledge_trace') {
+                const query = args.query || args.symbol || '';
+                const { detail } = appendActivityRow(activity, '⌕', 'search-icon', errorClass);
+                detail.textContent = query
+                    ? `已检索知识图谱：${summarizeCommand(query)}`
+                    : '已检索项目知识图谱';
+                if (isFailed && statusText) detail.textContent += ` · ${statusText}`;
+                return;
+            }
+            const friendlyTools = {
+                todo_write: '已更新任务计划',
+                todo_read: '已读取任务计划',
+                knowledge_index: '已刷新项目知识图谱',
+                knowledge_status: '已检查知识图谱状态',
+                knowledge_architecture: '已读取项目架构',
+                request_verification: '已请求独立验证',
+                workspace_snapshot: '已创建文件快照',
+                workspace_rollback: '已恢复文件快照',
+                bash_reset: '已重置 Bash 会话'
+            };
+            if (friendlyTools[name]) {
+                let text = friendlyTools[name];
+                if (name === 'todo_write' && resultStatus === 'verification_required') {
+                    const pendingId = resultPayload.verification_todo_id || '';
+                    text = pendingId
+                        ? `已转交独立验证：${pendingId}`
+                        : '已转交独立验证';
+                } else if (name === 'request_verification' && args.todo_id) {
+                    text += `：${args.todo_id}`;
+                } else if (name === 'workspace_snapshot' && args.label) {
+                    text += `：${summarizeCommand(args.label)}`;
+                }
+                const { detail } = appendActivityRow(
+                    activity,
+                    isFailed ? '!' : '•',
+                    '',
+                    errorClass
+                );
+                detail.textContent = isFailed && statusText
+                    ? `${text} · ${statusText}`
+                    : text;
+                return;
+            }
+
+            const { detail } = appendActivityRow(
+                activity,
+                isFailed ? '!' : '•',
+                '',
+                errorClass
+            );
             const baseText = label === name ? name : `${label} · ${name}`;
-            const statusText = runStatusLabels[resultStatus];
             detail.textContent = statusText ? `${baseText} · ${statusText}` : baseText;
-
-            row.append(icon, detail);
-            activity.appendChild(row);
-            activity.hidden = false;
         }
 
         function isSessionStreaming(id) {
@@ -444,8 +702,11 @@
             runtime.agentDiv = agentDiv;
             runtime.contentDiv = agentDiv.querySelector('.msg-content');
             (runtime.tools || []).forEach(tool => {
-                appendToolStatus(agentDiv, tool.name, tool.content);
+                appendToolStatus(agentDiv, tool.name, tool.content, tool.arguments);
             });
+            if ((runtime.tools || []).length > 0 && runtime.contentDiv.textContent === '思考中...') {
+                runtime.contentDiv.textContent = '';
+            }
             chatContainer.scrollTop = chatContainer.scrollHeight;
         }
 
@@ -645,6 +906,7 @@
             resizeInput();
             sendBtn.classList.toggle('active', !!inputEl.value.trim());
         });
+        document.getElementById('set-permission-mode').addEventListener('change', updatePermissionModeHint);
 
         // 历史记录
         async function loadSessions() {
@@ -652,9 +914,21 @@
                 const res = await fetch('/api/sessions');
                 if (!res.ok) return [];
                 const sessions = await res.json();
-                sessionsCache = sessions;
+                const activeSessions = [];
+                streamingSessions.forEach((runtime, id) => {
+                    if (!sessions.some(item => item.id === id)) {
+                        const known = sessionsById.get(id);
+                        activeSessions.push({
+                            id,
+                            title: known?.title || optimisticSessionTitle(runtime.userText || '新对话'),
+                            created_at: known?.created_at || new Date().toISOString(),
+                            optimistic: true
+                        });
+                    }
+                });
+                sessionsCache = [...activeSessions, ...sessions];
                 sessionsById.clear();
-                sessions.forEach(s => {
+                sessionsCache.forEach(s => {
                     sessionsById.set(s.id, s);
                 });
                 renderSessionList();
@@ -728,6 +1002,8 @@
                 document.getElementById('set-langsmith-tracing').checked = data.LANGSMITH_TRACING === 'true';
                 document.getElementById('set-langsmith-project').value = data.LANGSMITH_PROJECT || 'coding-agent';
                 if (data.WORKSPACE_PATH) document.getElementById('set-workspace').value = data.WORKSPACE_PATH;
+                document.getElementById('set-permission-mode').value = data.PERMISSION_MODE || 'strict';
+                updatePermissionModeHint();
                 if (!data.LLM_API_KEY || !data.EMBEDDING_API_KEY) {
                     openSettings();
                     showToast('首次使用请填写 LLM 和 Embedding API Key');
@@ -749,12 +1025,60 @@
                 workspace_path: document.getElementById('set-workspace').value || null,
                 langsmith_tracing: document.getElementById('set-langsmith-tracing').checked,
                 langsmith_api_key: document.getElementById('set-langsmith-key').value || null,
-                langsmith_project: document.getElementById('set-langsmith-project').value || null
+                langsmith_project: document.getElementById('set-langsmith-project').value || null,
+                permission_mode: document.getElementById('set-permission-mode').value
             };
             await fetch('/api/settings', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
             showToast('设置已保存');
             closeSettings();
             loadSettings();
+        }
+
+        function optimisticSessionTitle(text) {
+            const shortTitle = text.slice(0, 20);
+            return text.length > 20 ? `${shortTitle}...` : shortTitle;
+        }
+
+        async function applySessionWorkspace() {
+            if (!sessionId) {
+                showToast('当前没有可同步的会话', 'error');
+                return;
+            }
+            if (isSessionStreaming(sessionId)) {
+                showToast('任务运行中，请等待暂停或完成后再同步', 'error');
+                return;
+            }
+            const button = document.getElementById('sync-workspace-btn');
+            button.disabled = true;
+            button.textContent = '同步中...';
+            try {
+                const response = await fetch(
+                    `/api/sessions/${encodeURIComponent(sessionId)}/workspace/apply`,
+                    { method: 'POST' }
+                );
+                const payload = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    throw new Error(payload.detail || `HTTP ${response.status}`);
+                }
+                const applied = (payload.applied_files || []).length;
+                const deleted = (payload.deleted_files || []).length;
+                const conflicts = (payload.conflicts || []).length;
+                if (payload.status === 'no_changes') {
+                    showToast('没有需要同步的修改');
+                } else if (conflicts > 0) {
+                    showToast(
+                        `已同步 ${applied} 个、删除 ${deleted} 个文件；${conflicts} 个冲突未覆盖`,
+                        'error'
+                    );
+                } else {
+                    showToast(`已同步 ${applied} 个、删除 ${deleted} 个文件到工作区`);
+                }
+            } catch (error) {
+                showToast(`同步失败：${error.message}`, 'error');
+            } finally {
+                button.disabled = false;
+                button.textContent = '同步到工作区';
+            }
         }
 
         // 聊天
@@ -780,6 +1104,19 @@
                 localStorage.setItem('current_session_id', sessionId);
             }
             const requestSessionId = sessionId;
+            if (isNewSession) {
+                const optimisticSession = {
+                    id: requestSessionId,
+                    title: optimisticSessionTitle(text),
+                    created_at: new Date().toISOString(),
+                    optimistic: true
+                };
+                sessionsCache = [
+                    optimisticSession,
+                    ...sessionsCache.filter(item => item.id !== requestSessionId)
+                ];
+                sessionsById.set(requestSessionId, optimisticSession);
+            }
 
             const userDiv = createMessageElement('user', text);
             chatContainer.appendChild(userDiv);
@@ -858,10 +1195,16 @@
                         contentDiv.textContent += data.content;
                         if (runtime) runtime.content = contentDiv.textContent;
                     } else if (data.type === 'tool_end') {
-                        appendToolStatus(agentDiv, data.name, data.content);
-                        contentDiv.textContent = '继续思考中...';
+                        appendToolStatus(agentDiv, data.name, data.content, data.arguments);
+                        if (contentDiv.textContent === '思考中...' || contentDiv.textContent === '继续思考中...') {
+                            contentDiv.textContent = '';
+                        }
                         if (runtime) {
-                            runtime.tools.push({ name: data.name, content: data.content });
+                            runtime.tools.push({
+                                name: data.name,
+                                content: data.content,
+                                arguments: data.arguments
+                            });
                             runtime.content = contentDiv.textContent;
                         }
                     } else if (data.type === 'interrupt') {
@@ -888,6 +1231,10 @@
                     }
                     chatContainer.scrollTop = chatContainer.scrollHeight;
                 }
+            }
+            const activityLabel = agentDiv.querySelector('.activity-label');
+            if (activityLabel && activityLabel.textContent === '正在思考') {
+                activityLabel.textContent = '执行过程';
             }
             return terminalStatus;
         }

@@ -15,6 +15,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.observability import record_audit
 from app.tools.base import tool
 from app.tools.file import get_workspace_dir
 from app.tools.process_manager import (
@@ -384,6 +385,23 @@ async def run_file(filename: str, mode: RunMode = "auto") -> str:
 
     code_content = target.read_text(encoding="utf-8")
     resolved_mode = _resolve_mode(code_content, mode, target, workspace)
+    if settings.PERMISSION_MODE in {"workspace", "full"}:
+        record_audit(
+            action="run_file",
+            resource=str(target),
+            decision=f"automatic_policy:{settings.PERMISSION_MODE}",
+            detail={
+                "filename": filename,
+                "mode": resolved_mode,
+                "permission_mode": settings.PERMISSION_MODE,
+            },
+        )
+        return await asyncio.to_thread(
+            execute_file,
+            filename,
+            mode,
+            get_current_session(),
+        )
     approval_data = interrupt({
         "filename": filename,
         "code": code_content,

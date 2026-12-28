@@ -9,6 +9,69 @@ from typing import Literal
 
 
 RiskLevel = Literal["low", "medium", "high", "critical", "blocked"]
+PermissionMode = Literal["strict", "workspace", "full"]
+
+
+def normalize_permission_mode(value: str | None) -> PermissionMode:
+    normalized = (value or "strict").strip().lower()
+    if normalized not in {"strict", "workspace", "full"}:
+        return "strict"
+    return normalized  # type: ignore[return-value]
+
+
+_MKTEMP_ASSIGNMENT = re.compile(
+    r"""\b([A-Za-z_][A-Za-z0-9_]*)=["']?\$\(\s*mktemp\s+-d\b[^)]*\)["']?"""
+)
+_TEMP_CLEANUP_SEGMENT = re.compile(
+    r"""^rm\s+(?:-[rRfFv]+\s+)*["']?\$\{?(?P<var>[A-Za-z_][A-Za-z0-9_]*)\}?["']?\s*$"""
+)
+
+
+def _is_safe_temp_cleanup(command: str) -> bool:
+    """Allow workspace mode to clean mktemp dirs created in the same command."""
+    temp_vars = set(_MKTEMP_ASSIGNMENT.findall(command))
+    if not temp_vars:
+        return False
+    destructive_segments = 0
+    for segment in re.split(r"&&|\|\||[;\n]", command):
+        cleaned = segment.strip()
+        if not _contains_command(
+            cleaned,
+            {"rm", "rmdir", "unlink", "del", "erase", "remove-item", "rd",
+             "taskkill", "kill", "pkill", "dd", "truncate", "shred"},
+        ):
+            continue
+        match = _TEMP_CLEANUP_SEGMENT.fullmatch(cleaned)
+        if not match or match.group("var") not in temp_vars:
+            return False
+        destructive_segments += 1
+    return destructive_segments > 0
+
+
+def requires_manual_approval(
+    assessment: CommandAssessment,
+    mode: str | None = None,
+) -> bool:
+    """Return whether an assessed command still needs an explicit human decision."""
+    if assessment.blocked or not assessment.needs_approval:
+        return False
+    permission_mode = normalize_permission_mode(mode)
+    if permission_mode == "strict":
+        return True
+    if permission_mode == "full":
+        return False
+
+    high_risk_codes = {
+        finding.code
+        for finding in assessment.findings
+        if finding.level in {"high", "critical", "blocked"}
+    }
+    if (
+        "destructive" in high_risk_codes
+        and _is_safe_temp_cleanup(assessment.command)
+    ):
+        high_risk_codes.discard("destructive")
+    return not high_risk_codes.issubset({"code_execution", "unrecognized_command"})
 
 
 @dataclass(frozen=True)

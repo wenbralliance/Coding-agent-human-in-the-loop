@@ -83,15 +83,23 @@ class Tool:
                 if isinstance(result_payload, dict):
                     result_status = str(result_payload.get("status") or "")
                     if result_status in {
+                        "runtime_error",
+                        "dependency_error",
+                        "environment_error",
+                        "launch_error",
+                        "invalid_file",
+                        "not_found",
+                        "tool_error",
                         "rejected",
                         "permission_denied",
                         "invalid_arguments",
                         "timeout",
-                        "tool_error",
                         "loop_detected",
                         "dependency_blocked",
                         "bash_unavailable",
                         "session_lost",
+                        "snapshot_failed",
+                        "blocked",
                     }:
                         status = "error"
                         error_code = str(

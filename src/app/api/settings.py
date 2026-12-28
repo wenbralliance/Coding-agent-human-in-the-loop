@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 from pydantic import BaseModel
 from pathlib import Path
+from typing import Literal
 from app.config import ENV_PATH, settings
 from app.llm.tracing import refresh_langsmith
 
@@ -14,6 +15,7 @@ class SettingsUpdate(BaseModel):
     langsmith_tracing: bool | None = None
     langsmith_api_key: str | None = None
     langsmith_project: str | None = None
+    permission_mode: Literal["strict", "workspace", "full"] | None = None
 
 
 @router.get("/api/settings")
@@ -29,6 +31,7 @@ def get_settings():
             if "API_KEY" in k and v:
                 v = v[:4] + "***" + v[-4:] if len(v) > 8 else "***"
             config[k] = v
+    config.setdefault("PERMISSION_MODE", settings.PERMISSION_MODE)
     return config
 
 
@@ -43,6 +46,7 @@ def update_settings(data: SettingsUpdate):
         updates["LANGSMITH_TRACING"] = "true" if data.langsmith_tracing else "false"
     if data.langsmith_api_key: updates["LANGSMITH_API_KEY"] = data.langsmith_api_key
     if data.langsmith_project: updates["LANGSMITH_PROJECT"] = data.langsmith_project
+    if data.permission_mode: updates["PERMISSION_MODE"] = data.permission_mode
 
     if not updates: return {"status": "no_change"}
 
@@ -76,6 +80,8 @@ def update_settings(data: SettingsUpdate):
         settings.LANGSMITH_API_KEY = data.langsmith_api_key
     if data.langsmith_project:
         settings.LANGSMITH_PROJECT = data.langsmith_project
+    if data.permission_mode:
+        settings.PERMISSION_MODE = data.permission_mode
     refresh_langsmith()
 
     return {"status": "ok"}

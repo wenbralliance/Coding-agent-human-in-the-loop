@@ -24,6 +24,7 @@ from app.runtime.verification import (
     normalize_command,
     record_verification_result,
 )
+from app.security import assess_bash_command, requires_manual_approval
 from app.tools.bash import bash_sessions
 from app.tools.file import get_workspace_dir
 
@@ -104,57 +105,117 @@ async def verifier_node(state: AgentState, writer: StreamWriter) -> dict:
 
     workspace = get_workspace_dir().resolve()
     code_hash = await asyncio.to_thread(workspace_code_hash, workspace)
+    assessments = [
+        assess_bash_command(command, workspace, workspace)
+        for command in commands
+    ]
+    blocked_assessments = [item for item in assessments if item.blocked]
+    if blocked_assessments:
+        findings = [
+            {
+                "code": finding.code,
+                "level": finding.level,
+                "message": finding.message,
+            }
+            for item in blocked_assessments
+            for finding in item.findings
+        ]
+        payload = {
+            "status": "blocked",
+            "todo_id": todo_id,
+            "message": "验证计划包含当前权限策略禁止执行的命令",
+            "failure_class": "permission_denied",
+            "findings": findings,
+        }
+        return {
+            "messages": [
+                SystemMessage(
+                    content="[Verifier Agent] "
+                    + json.dumps(payload, ensure_ascii=False)
+                )
+            ],
+            "verification_status": "blocked",
+            "verification_result": payload,
+            "verification_todo_id": "",
+        }
+
     plan_material = "\0".join([todo_id, code_hash, *commands])
     approval_id = hashlib.sha256(plan_material.encode("utf-8")).hexdigest()[:24]
-    record_approval_pending(
-        approval_id=approval_id,
-        tool_name="verifier",
-        action_hash=approval_id,
-        risk_level="high",
+    manual_required = settings.PERMISSION_MODE == "strict" or any(
+        requires_manual_approval(item, settings.PERMISSION_MODE)
+        for item in assessments
     )
-    response = interrupt(
-        {
-            "type": "verification",
-            "tool": "verifier",
-            "todo_id": todo_id,
-            "plan_id": approval_id,
-            "filename": f"todo:{todo_id}",
-            "code": "\n".join(commands),
-            "commands": commands,
-            "code_hash": code_hash,
-            "risk_level": "high",
-            "approval_id": approval_id,
-            "findings": [
+    if manual_required:
+        findings_payload = [
+            {
+                "code": finding.code,
+                "level": finding.level,
+                "message": finding.message,
+            }
+            for item in assessments
+            for finding in item.findings
+        ]
+        if not findings_payload:
+            findings_payload = [
                 {
                     "code": "code_execution",
                     "level": "high",
                     "message": "验证计划会执行项目测试或构建命令，审批绑定当前代码哈希。",
                 }
-            ],
-        }
-    )
-    decision = response.get("action") if isinstance(response, dict) else "reject"
-    record_approval_decision(
-        approval_id=approval_id,
-        tool_name="verifier",
-        action_hash=approval_id,
-        risk_level="high",
-        decision="approved" if decision == "approve" else "rejected",
-        wait_seconds=approval_pending_seconds(approval_id),
-    )
-    if decision != "approve":
-        payload = {
-            "status": "blocked",
-            "todo_id": todo_id,
-            "message": "用户拒绝或代码已变化，验证计划未执行",
-            "failure_class": "permission_denied",
-        }
-        return {
-            "messages": [SystemMessage(content="[Verifier Agent] " + json.dumps(payload, ensure_ascii=False))],
-            "verification_status": "blocked",
-            "verification_result": payload,
-            "verification_todo_id": "",
-        }
+            ]
+        plan_risk = (
+            "critical"
+            if any(item.risk_level == "critical" for item in assessments)
+            else "high"
+        )
+        record_approval_pending(
+            approval_id=approval_id,
+            tool_name="verifier",
+            action_hash=approval_id,
+            risk_level=plan_risk,
+        )
+        response = interrupt(
+            {
+                "type": "verification",
+                "tool": "verifier",
+                "todo_id": todo_id,
+                "plan_id": approval_id,
+                "filename": f"todo:{todo_id}",
+                "code": "\n".join(commands),
+                "commands": commands,
+                "code_hash": code_hash,
+                "risk_level": plan_risk,
+                "approval_id": approval_id,
+                "findings": findings_payload,
+            }
+        )
+        decision = response.get("action") if isinstance(response, dict) else "reject"
+        record_approval_decision(
+            approval_id=approval_id,
+            tool_name="verifier",
+            action_hash=approval_id,
+            risk_level=plan_risk,
+            decision="approved" if decision == "approve" else "rejected",
+            wait_seconds=approval_pending_seconds(approval_id),
+        )
+        if decision != "approve":
+            payload = {
+                "status": "blocked",
+                "todo_id": todo_id,
+                "message": "用户拒绝或代码已变化，验证计划未执行",
+                "failure_class": "permission_denied",
+            }
+            return {
+                "messages": [
+                    SystemMessage(
+                        content="[Verifier Agent] "
+                        + json.dumps(payload, ensure_ascii=False)
+                    )
+                ],
+                "verification_status": "blocked",
+                "verification_result": payload,
+                "verification_todo_id": "",
+            }
 
     results = []
     all_passed = True

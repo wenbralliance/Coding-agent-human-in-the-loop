@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 import time
 from contextlib import asynccontextmanager
@@ -32,8 +33,9 @@ from app.memory.store import MemoryStore
 from app.api.schemas import ChatRequest
 from app.api.settings import router as settings_router
 from app.api.knowledge import router as knowledge_router
-from app.config import APP_HOME, settings
-from app.db.connection import db_session
+from app.config import settings
+from app.db.checkpoint_migration import migrate_legacy_checkpoints
+from app.db.connection import db_session, resolve_database_path
 from app.db.schema import create_all_tables
 from app.llm.resilience import get_llm_circuit_snapshot
 from app.llm.tracing import langgraph_trace_config, tracing_enabled
@@ -57,6 +59,7 @@ from langgraph.types import Command
 from langchain_core.messages import HumanMessage
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -70,6 +73,17 @@ async def lifespan(_app: FastAPI):
                 SELECT 1 FROM messages WHERE messages.session_id = sessions.id
             )
         """)
+    migration = await asyncio.to_thread(
+        migrate_legacy_checkpoints,
+        business_db_path,
+        checkpoint_path,
+    )
+    if migration.copied_checkpoints or migration.copied_writes:
+        logger.info(
+            "已迁移旧版 Checkpoint 到独立数据库: checkpoints=%s writes=%s",
+            migration.copied_checkpoints,
+            migration.copied_writes,
+        )
     await _configure_checkpoint()
     graph = builder.compile(checkpointer=memory)
     try:
@@ -126,9 +140,8 @@ builder.add_conditional_edges(
 builder.add_edge("limit", "save")
 builder.add_edge("save", END)
 
-checkpoint_path = Path(settings.DB_PATH)
-if not checkpoint_path.is_absolute():
-    checkpoint_path = APP_HOME / checkpoint_path
+business_db_path = resolve_database_path(settings.DB_PATH)
+checkpoint_path = resolve_database_path(settings.CHECKPOINT_DB_PATH)
 checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 checkpoint_connection = None
 memory = None
@@ -178,6 +191,7 @@ def health():
         "status": "ok",
         "configured": bool(settings.LLM_API_KEY and settings.EMBEDDING_API_KEY),
         "version": settings.WORKFLOW_VERSION,
+        "permission_mode": settings.PERMISSION_MODE,
         "canary_percent": settings.CANARY_PERCENT,
         "canary_rollback": bool(
             settings.CANARY_VERSION.strip()
@@ -197,7 +211,10 @@ def health():
             "available_slots": task_capacity.available_slots,
             "max_concurrent": settings.MAX_CONCURRENT_TASKS,
         },
-        "checkpoint": {"backend": "sqlite"},
+        "checkpoint": {
+            "backend": "sqlite",
+            "dedicated": checkpoint_path.resolve() != business_db_path.resolve(),
+        },
     }
 
 
@@ -257,13 +274,42 @@ async def _finish_run_from_state(
     values = await _task_state(config)
     termination_reason = str(values.get("termination_reason") or "")
     effective_status = status
-    if status == "completed" and termination_reason in {
+    if termination_reason == "no_progress":
+        effective_status = "paused"
+    elif status == "completed" and termination_reason in {
         "llm_error",
         "tool_limit",
         "loop_detected",
         "todo_required",
     }:
         effective_status = "failed"
+    if effective_status == "completed":
+        session_id = str(values.get("session_id") or "")
+        if session_id:
+            try:
+                applied = await asyncio.to_thread(
+                    session_workspaces.apply,
+                    session_id,
+                )
+                if applied["status"] not in {"no_changes", "not_found"}:
+                    record_audit(
+                        action="workspace_apply",
+                        resource=applied.get("base_workspace", session_id),
+                        decision=applied["status"],
+                        detail={
+                            "applied_files": applied.get("applied_files", []),
+                            "deleted_files": applied.get("deleted_files", []),
+                            "conflicts": applied.get("conflicts", []),
+                        },
+                    )
+            except Exception as exc:
+                logger.warning("自动同步会话 worktree 到工作区失败: %s", exc)
+                record_audit(
+                    action="workspace_apply",
+                    resource=session_id,
+                    decision="failed",
+                    detail={"error": str(exc)},
+                )
     todos = values.get("todos", [])
     finish_task_run(
         run_id,
@@ -319,11 +365,18 @@ async def _stream_graph(graph_input, config: dict, session_id: str):
             if node_name == "tools" and isinstance(node_output, dict):
                 for message in node_output.get("messages", []):
                     if getattr(message, "type", "") == "tool":
+                        artifact = getattr(message, "artifact", None)
+                        arguments = (
+                            artifact.get("arguments", {})
+                            if isinstance(artifact, dict)
+                            else {}
+                        )
                         yield _sse(
                             {
                                 "type": "tool_end",
                                 "name": getattr(message, "name", ""),
                                 "content": message.content,
+                                "arguments": arguments,
                             }
                         )
 
@@ -430,6 +483,8 @@ async def chat_endpoint(req: ChatRequest):
         "user_input": req.message,
         "messages": [HumanMessage(content=req.message)],
         "tool_rounds": 0,
+        "total_tool_rounds": 0,
+        "no_progress_rounds": 0,
         "todos": [item.model_dump() for item in resumed_items],
         "recent_tool_signatures": [],
         "loop_detected": False,
@@ -568,6 +623,24 @@ def get_session_todos(session_id: str):
 async def get_session_workspace(session_id: str):
     workspace = await asyncio.to_thread(session_workspaces.ensure, session_id)
     return workspace.as_dict()
+
+
+@app.post("/api/sessions/{session_id}/workspace/apply")
+async def apply_session_workspace(session_id: str):
+    result = await asyncio.to_thread(session_workspaces.apply, session_id)
+    if result["status"] == "not_found":
+        raise HTTPException(status_code=404, detail="会话工作区不存在")
+    record_audit(
+        action="workspace_apply",
+        resource=result.get("base_workspace", session_id),
+        decision=result["status"],
+        detail={
+            "applied_files": result.get("applied_files", []),
+            "deleted_files": result.get("deleted_files", []),
+            "conflicts": result.get("conflicts", []),
+        },
+    )
+    return result
 
 
 @app.get("/api/metrics")

@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import threading
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -13,6 +14,16 @@ from app.config import APP_HOME, settings
 from app.db.connection import db_session
 from app.knowledge.extractor import IGNORED_DIRECTORIES, is_excluded_path
 from app.knowledge.indexer import _iter_project_files
+
+
+def _contents_equivalent(left: bytes | None, right: bytes | None) -> bool:
+    if left is None or right is None:
+        return left is right
+    if left == right:
+        return True
+    if b"\x00" in left or b"\x00" in right:
+        return False
+    return left.replace(b"\r\n", b"\n") == right.replace(b"\r\n", b"\n")
 
 
 @dataclass
@@ -184,9 +195,6 @@ class SessionWorkspaceManager:
             base_revision: str | None = None
             use_worktree = self._is_git_repo(base) and self._has_head(base)
             if use_worktree:
-                base_revision = self._run_git(
-                    "-C", str(base), "rev-parse", "HEAD"
-                ).stdout.strip()
                 existing_branch = subprocess.run(
                     [self._git_executable(), "-C", str(base), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
                     check=False,
@@ -207,6 +215,9 @@ class SessionWorkspaceManager:
                 # as the isolated session's clean starting baseline.
                 self._overlay_current_files(base, target)
                 self._commit_snapshot(target, "chore: capture session starting workspace")
+                base_revision = self._run_git(
+                    "-C", str(target), "rev-parse", "HEAD"
+                ).stdout.strip()
             else:
                 self._copy_non_git_workspace(base, target)
                 if not any(path.is_file() for path in target.rglob("*")):
@@ -241,6 +252,179 @@ class SessionWorkspaceManager:
                     ),
                 )
             return workspace
+
+    def _git_bytes(self, cwd: Path, *arguments: str, timeout: int = 60):
+        return subprocess.run(
+            [self._git_executable(), "-C", str(cwd), *arguments],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+
+    def _changed_paths_since(self, worktree: Path, baseline: str) -> list[str]:
+        diff = self._git_bytes(
+            worktree,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            baseline,
+        )
+        if diff.returncode != 0:
+            raise RuntimeError(
+                "无法计算会话 worktree 差异: "
+                + diff.stderr.decode("utf-8", errors="replace").strip()
+            )
+        untracked = self._git_bytes(
+            worktree,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        )
+        if untracked.returncode != 0:
+            raise RuntimeError(
+                "无法列出会话 worktree 新文件: "
+                + untracked.stderr.decode("utf-8", errors="replace").strip()
+            )
+        paths: set[str] = set()
+        for raw in (diff.stdout + b"\0" + untracked.stdout).split(b"\0"):
+            if not raw:
+                continue
+            path = os.fsdecode(raw).replace("\\", "/")
+            if path and path != ".coding-agent-session-baseline":
+                paths.add(path)
+        return sorted(paths)
+
+    def _baseline_file_bytes(
+        self,
+        worktree: Path,
+        baseline: str,
+        relative_path: str,
+    ) -> bytes | None:
+        result = self._git_bytes(
+            worktree,
+            "show",
+            f"{baseline}:{relative_path}",
+            timeout=30,
+        )
+        return result.stdout if result.returncode == 0 else None
+
+    def apply(self, session_id: str) -> dict:
+        """Copy conflict-free session worktree changes back to the base workspace."""
+        with self._lock:
+            workspace = self.get(session_id)
+            if not workspace:
+                return {
+                    "status": "not_found",
+                    "session_id": session_id,
+                    "applied_files": [],
+                    "deleted_files": [],
+                    "conflicts": [],
+                }
+            base = Path(workspace.base_workspace).resolve()
+            worktree = Path(workspace.worktree_path).resolve()
+            if not base.is_dir() or not worktree.is_dir():
+                return {
+                    "status": "not_found",
+                    "session_id": session_id,
+                    "base_workspace": str(base),
+                    "applied_files": [],
+                    "deleted_files": [],
+                    "conflicts": [],
+                }
+            baseline = workspace.base_revision or self._run_git(
+                "-C", str(worktree), "rev-parse", "HEAD"
+            ).stdout.strip()
+            baseline_check = self._git_bytes(
+                worktree,
+                "cat-file",
+                "-e",
+                f"{baseline}^{{commit}}",
+                timeout=15,
+            )
+            if baseline_check.returncode != 0:
+                baseline = self._run_git(
+                    "-C", str(worktree), "rev-parse", "HEAD"
+                ).stdout.strip()
+            changed_paths = self._changed_paths_since(worktree, baseline)
+            if not changed_paths:
+                return {
+                    "status": "no_changes",
+                    "session_id": session_id,
+                    "base_workspace": str(base),
+                    "applied_files": [],
+                    "deleted_files": [],
+                    "conflicts": [],
+                }
+
+            applied: list[str] = []
+            deleted: list[str] = []
+            conflicts: list[str] = []
+            for relative_path in changed_paths:
+                path_parts = Path(relative_path).parts
+                if (
+                    relative_path.startswith("/")
+                    or ".." in path_parts
+                    or ".git" in path_parts
+                ):
+                    conflicts.append(relative_path)
+                    continue
+                worktree_file = (worktree / relative_path).resolve()
+                base_file = (base / relative_path).resolve()
+                if (
+                    not worktree_file.is_relative_to(worktree)
+                    or not base_file.is_relative_to(base)
+                    or worktree_file.is_symlink()
+                ):
+                    conflicts.append(relative_path)
+                    continue
+                baseline_bytes = self._baseline_file_bytes(
+                    worktree,
+                    baseline,
+                    relative_path,
+                )
+                if base_file.exists() and not base_file.is_file():
+                    conflicts.append(relative_path)
+                    continue
+                base_bytes = base_file.read_bytes() if base_file.is_file() else None
+                worktree_bytes = (
+                    worktree_file.read_bytes()
+                    if worktree_file.is_file()
+                    else None
+                )
+                if _contents_equivalent(base_bytes, worktree_bytes):
+                    continue
+                if not _contents_equivalent(base_bytes, baseline_bytes):
+                    conflicts.append(relative_path)
+                    continue
+                if worktree_file.is_file():
+                    base_file.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = base_file.with_name(
+                        f".{base_file.name}.sync_{uuid.uuid4().hex[:8]}"
+                    )
+                    temporary.write_bytes(worktree_bytes or b"")
+                    os.replace(temporary, base_file)
+                    applied.append(relative_path.replace("\\", "/"))
+                elif not worktree_file.exists():
+                    if base_file.is_file():
+                        base_file.unlink()
+                        deleted.append(relative_path.replace("\\", "/"))
+
+            if not applied and not deleted and not conflicts:
+                status = "no_changes"
+            elif conflicts:
+                status = "partial" if applied or deleted else "conflict"
+            else:
+                status = "applied"
+            return {
+                "status": status,
+                "session_id": session_id,
+                "base_workspace": str(base),
+                "applied_files": sorted(applied),
+                "deleted_files": sorted(deleted),
+                "conflicts": sorted(conflicts),
+            }
 
     def path_for(self, session_id: str) -> Path | None:
         workspace = self.get(session_id)

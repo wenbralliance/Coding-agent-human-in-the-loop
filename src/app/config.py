@@ -1,7 +1,7 @@
 import os
 import sys
 from pathlib import Path
-from pydantic import field_validator, ValidationError
+from pydantic import field_validator, model_validator, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.template import ENV_TEMPLATE
@@ -40,7 +40,6 @@ class Settings(BaseSettings):
     LLM_RETRY_BACKOFF: float = 1.0
     LLM_TIMEOUT: int = 60
     LLM_FALLBACK_MODEL: str = ""
-    LLM_SESSION_TOKEN_BUDGET: int = 200_000
     LLM_DAILY_COST_BUDGET_USD: float = 5.0
     LLM_BUDGET_DEGRADE_RATIO: float = 0.8
     LLM_INPUT_COST_PER_MILLION: float = 0.0
@@ -63,7 +62,9 @@ class Settings(BaseSettings):
 
     # ========== 其他配置（都有默认值） ==========
     DB_PATH: str = "data/coding_agent.db"
+    CHECKPOINT_DB_PATH: str = "data/checkpoints.db"
     WORKSPACE_PATH: str = "workspace"
+    PERMISSION_MODE: str = "strict"
     SANDBOX_MODE: str = "subprocess"
     SANDBOX_TIMEOUT: int = 10
     GUI_STARTUP_GRACE: float = 2.0
@@ -80,7 +81,9 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_TASKS: int = 4
     TASK_QUEUE_TIMEOUT: float = 10.0
     LOOP_REPEAT_THRESHOLD: int = 3
-    AGENT_MAX_ROUNDS: int = 32
+    AGENT_MAX_ROUNDS: int = 64
+    AGENT_MAX_TOTAL_ROUNDS: int = 128
+    MAX_NO_PROGRESS_ROUNDS: int = 12
     MULTI_AGENT_ENABLED: bool = True
     REVIEW_AGENT_ENABLED: bool = True
     REVIEW_ONLY_IN_CANARY: bool = True
@@ -115,6 +118,52 @@ class Settings(BaseSettings):
             raise ValueError(f"{info.field_name} 不能为空")
         return v
 
+    @field_validator("PERMISSION_MODE")
+    @classmethod
+    def validate_permission_mode(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"strict", "workspace", "full"}:
+            raise ValueError("PERMISSION_MODE 只能是 strict、workspace 或 full")
+        return normalized
+
+    @model_validator(mode="after")
+    def check_checkpoint_database_is_separate(self):
+        def resolved(value: str) -> Path:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                path = APP_HOME / path
+            return path.resolve()
+
+        if resolved(self.DB_PATH) == resolved(self.CHECKPOINT_DB_PATH):
+            raise ValueError(
+                "CHECKPOINT_DB_PATH 必须与 DB_PATH 指向不同文件，"
+                "避免异步 Checkpoint 与业务 SQLite 写锁互相阻塞"
+            )
+        return self
+
+def upgrade_legacy_round_limits(path: Path = ENV_PATH) -> bool:
+    """Upgrade the old template's 32-round default without touching custom values."""
+    if not path.exists():
+        return False
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if any(line.strip().startswith("AGENT_MAX_TOTAL_ROUNDS=") for line in lines):
+        return False
+    upgraded = False
+    new_lines: list[str] = []
+    for line in lines:
+        if line.strip() == "AGENT_MAX_ROUNDS=32":
+            new_lines.append("AGENT_MAX_ROUNDS=64")
+            upgraded = True
+        else:
+            new_lines.append(line)
+    if not upgraded:
+        return False
+    new_lines.append("AGENT_MAX_TOTAL_ROUNDS=128")
+    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return True
+
+
+upgrade_legacy_round_limits(ENV_PATH)
 settings = Settings()
 
 def load_settings() -> Settings | None:

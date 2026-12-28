@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
+import hashlib
 import json
 import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -33,7 +36,11 @@ from app.runtime.workspace import (
     workspace_write_coordinator,
     workspace_snapshots,
 )
-from app.security import CommandAssessment, assess_bash_command
+from app.security import (
+    CommandAssessment,
+    assess_bash_command,
+    requires_manual_approval,
+)
 from app.tools.base import tool
 from app.tools.file import get_workspace_dir
 from app.tools.process_manager import (
@@ -118,6 +125,7 @@ def _bash_env(workspace: Path, executable: Path) -> dict[str, str]:
 
     git_root = executable.parent.parent
     path_parts = [
+        Path(sys.executable).resolve().parent,
         git_root / "mingw64" / "bin",
         git_root / "usr" / "bin",
         git_root / "bin",
@@ -153,8 +161,11 @@ def _bash_env(workspace: Path, executable: Path) -> dict[str, str]:
             "LC_ALL": "C.UTF-8",
             "CODING_AGENT_WORKSPACE": str(workspace),
             "CODING_AGENT_SHELL": "git-bash",
+            "CODING_AGENT_PYTHON": str(Path(sys.executable).resolve()),
         }
     )
+    if os.environ.get("PYTHONPATH"):
+        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
     return env
 
 
@@ -530,6 +541,109 @@ def _resolve_cwd(raw_cwd: str, workspace: Path) -> Path:
     return candidate
 
 
+def _git_executable_for_status() -> str | None:
+    try:
+        bash = find_bash_executable()
+    except BashUnavailableError:
+        bash = None
+    if bash is not None:
+        git_root = bash.parent.parent
+        for candidate in (
+            git_root / "cmd" / "git.exe",
+            git_root / "bin" / "git.exe",
+            git_root / "mingw64" / "bin" / "git.exe",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which("git.exe") or shutil.which("git")
+
+
+def _workspace_changed_file_snapshot(workspace: Path) -> dict[str, dict]:
+    """Capture currently changed files so Bash calls can report edits and stats."""
+    if not (workspace / ".git").exists():
+        return {}
+    git = _git_executable_for_status()
+    if not git:
+        return {}
+    try:
+        result = subprocess.run(
+            [
+                git,
+                "-c",
+                "core.quotepath=false",
+                "-C",
+                str(workspace),
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode != 0:
+        return {}
+    snapshot: dict[str, dict] = {}
+    for line in result.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        raw_path = line[3:].strip().strip('"')
+        if " -> " in raw_path:
+            raw_path = raw_path.split(" -> ", 1)[1].strip('"')
+        if not raw_path:
+            continue
+        target = (workspace / raw_path).resolve()
+        if not target.is_relative_to(workspace):
+            continue
+        try:
+            content = target.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+        except FileNotFoundError:
+            content = None
+            digest = "<deleted>"
+        except OSError:
+            continue
+        snapshot[raw_path.replace("\\", "/")] = {
+            "sha256": digest,
+            "content": content,
+        }
+    return snapshot
+
+
+def _line_change_stats(
+    before: bytes | None,
+    after: bytes | None,
+) -> tuple[int, int] | None:
+    if (before is not None and b"\x00" in before) or (
+        after is not None and b"\x00" in after
+    ):
+        return None
+    before_lines = (
+        before.decode("utf-8", errors="replace").splitlines()
+        if before is not None
+        else []
+    )
+    after_lines = (
+        after.decode("utf-8", errors="replace").splitlines()
+        if after is not None
+        else []
+    )
+    added = 0
+    deleted = 0
+    matcher = difflib.SequenceMatcher(None, before_lines, after_lines)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "delete"}:
+            deleted += i2 - i1
+        if tag in {"replace", "insert"}:
+            added += j2 - j1
+    return added, deleted
+
+
 def _result_json(result: BashResult) -> str:
     return json.dumps(result.as_dict(), ensure_ascii=False)
 
@@ -635,6 +749,9 @@ async def _approve_if_needed(assessment: CommandAssessment) -> tuple[bool, str]:
         return False, "blocked"
     if not assessment.needs_approval:
         return True, "automatic"
+    permission_mode = settings.PERMISSION_MODE
+    if not requires_manual_approval(assessment, permission_mode):
+        return True, f"automatic_policy:{permission_mode}"
 
     record_approval_pending(
         approval_id=assessment.approval_id,
@@ -756,6 +873,12 @@ async def bash_exec(
         quoted = shlex_quote_git_bash(str(task_cwd))
         effective_command = f"cd -- {quoted} || exit 125\n{effective_command}"
     session_id = get_current_session() or "unknown"
+    track_changes = assessment.risk_level != "low" or bool(prepared_files)
+    changes_before = (
+        await asyncio.to_thread(_workspace_changed_file_snapshot, workspace)
+        if track_changes
+        else {}
+    )
     try:
         result = await asyncio.to_thread(
             bash_sessions.execute,
@@ -803,6 +926,26 @@ async def bash_exec(
         await release_write_guard()
         raise
 
+    changes_after = (
+        await asyncio.to_thread(_workspace_changed_file_snapshot, workspace)
+        if track_changes
+        else {}
+    )
+    file_changes: list[dict] = []
+    for path, after_snapshot in sorted(changes_after.items()):
+        before_snapshot = changes_before.get(path)
+        if before_snapshot and before_snapshot["sha256"] == after_snapshot["sha256"]:
+            continue
+        stats = _line_change_stats(
+            before_snapshot["content"] if before_snapshot else None,
+            after_snapshot.get("content"),
+        )
+        change = {"path": path}
+        if stats is not None:
+            change["added"] = stats[0]
+            change["deleted"] = stats[1]
+        file_changes.append(change)
+    changed_files = [item["path"] for item in file_changes]
     await release_write_guard()
     _record_verification_if_matched(
         session_id=session_id,
@@ -819,6 +962,7 @@ async def bash_exec(
         detail={
             "approval_id": assessment.approval_id,
             "risk_level": assessment.risk_level,
+            "permission_mode": settings.PERMISSION_MODE,
             "parallel": effective_parallel,
             "todo_id": todo_id or None,
             "files_written": len(prepared_files) if result.status == "completed" else 0,
@@ -827,7 +971,11 @@ async def bash_exec(
     )
     payload = result.as_dict()
     payload["risk_level"] = assessment.risk_level
+    payload["permission_mode"] = settings.PERMISSION_MODE
     payload["parallel"] = effective_parallel
+    if changed_files:
+        payload["changed_files"] = changed_files
+        payload["file_changes"] = file_changes
     if snapshot_id:
         payload["snapshot_id"] = snapshot_id
     if prepared_files:

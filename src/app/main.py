@@ -79,6 +79,8 @@ async def main():
                 "user_input": user_input,
                 "messages": [HumanMessage(content=user_input)],
                 "tool_rounds": 0,
+                "total_tool_rounds": 0,
+                "no_progress_rounds": 0,
                 "edit_batches": 0,
                 "edit_operations": 0,
                 "edited_files": [],
