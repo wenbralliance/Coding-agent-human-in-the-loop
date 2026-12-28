@@ -94,7 +94,7 @@ class Settings(BaseSettings):
     ALERT_TOOL_FAILURE_RATE: float = 0.2
     ALERT_TOOL_WINDOW_SIZE: int = 20
     ALERT_APPROVAL_WAIT_SECONDS: int = 600
-    WORKFLOW_VERSION: str = "v1.3.1-project-intelligence"
+    WORKFLOW_VERSION: str = "v1.3.2-project-intelligence"
     CANARY_VERSION: str = ""
     CANARY_PERCENT: int = 0
     MEMORY_CONFIDENCE_THRESHOLD: float = 0.6

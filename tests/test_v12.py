@@ -5,7 +5,6 @@ import asyncio
 import json
 import os
 import shutil
-import sqlite3
 import tempfile
 import threading
 import unittest
@@ -29,8 +28,9 @@ atexit.register(_cleanup_test_home)
 
 
 from fastapi.testclient import TestClient
+import aiosqlite
 from langchain_core.messages import AIMessage
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import StateGraph, START, END
 from pydantic import BaseModel
 
@@ -489,13 +489,13 @@ class V12IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(metrics.status_code, 200)
             self.assertIn("tasks", metrics.json())
 
-    def test_sqlite_checkpoint_survives_new_connection(self) -> None:
+    async def test_sqlite_checkpoint_survives_new_connection(self) -> None:
         checkpoint_db = _TEST_HOME / "reopen-checkpoint.db"
         config = {"configurable": {"thread_id": "persistent-thread"}}
 
-        def build_and_run(connection: sqlite3.Connection):
-            saver = SqliteSaver(connection)
-            saver.setup()
+        async def build_and_run(connection):
+            saver = AsyncSqliteSaver(connection)
+            await saver.setup()
             builder = StateGraph(dict)
             builder.add_node("done", lambda state: {"value": "saved"})
             builder.add_edge(START, "done")
@@ -503,18 +503,18 @@ class V12IntegrationTests(unittest.IsolatedAsyncioTestCase):
             compiled = builder.compile(checkpointer=saver)
             return compiled, saver
 
-        connection = sqlite3.connect(str(checkpoint_db), check_same_thread=False)
-        graph, saver = build_and_run(connection)
-        graph.invoke({"value": "initial"}, config=config)
-        connection.close()
+        connection = await aiosqlite.connect(str(checkpoint_db))
+        graph, saver = await build_and_run(connection)
+        await graph.ainvoke({"value": "initial"}, config=config)
+        await connection.close()
 
-        connection = sqlite3.connect(str(checkpoint_db), check_same_thread=False)
+        connection = await aiosqlite.connect(str(checkpoint_db))
         try:
-            graph, saver = build_and_run(connection)
-            snapshot = graph.get_state(config)
+            graph, saver = await build_and_run(connection)
+            snapshot = await graph.aget_state(config)
             self.assertEqual(snapshot.values.get("value"), "saved")
         finally:
-            connection.close()
+            await connection.close()
 
     async def test_different_sessions_can_execute_bash_concurrently(self) -> None:
         manager = BashSessionManager()
@@ -618,7 +618,8 @@ class V12IntegrationTests(unittest.IsolatedAsyncioTestCase):
             settings.WORKSPACE_PATH = old_workspace
 
     async def test_checkpoint_thread_deletion_uses_supported_sync_api(self) -> None:
-        await _delete_checkpoint_thread("thread-that-does-not-exist")
+        async with app.router.lifespan_context(app):
+            await _delete_checkpoint_thread("thread-that-does-not-exist")
 
 
 def asyncio_run(coroutine):

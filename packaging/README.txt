@@ -1,4 +1,4 @@
-Coding Agent v1.3.1 Windows 便携版
+Coding Agent v1.3.2 Windows 便携版
 ==================================
 
 启动方式

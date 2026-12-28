@@ -1,8 +1,6 @@
 import asyncio
-import atexit
 import json
 import re
-import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,6 +11,7 @@ from fastapi.responses import StreamingResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from pydantic import BaseModel
+import aiosqlite
 
 
 
@@ -52,7 +51,7 @@ from app.runtime.session_workspace import session_workspaces
 from app.tools.bash import bash_sessions, find_bash_executable
 from app.tools.process_manager import process_registry, tool_session
 
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Command
 from langchain_core.messages import HumanMessage
@@ -62,6 +61,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global graph
     with db_session() as db:
         create_all_tables(db)
         db.execute("""
@@ -70,11 +70,15 @@ async def lifespan(_app: FastAPI):
                 SELECT 1 FROM messages WHERE messages.session_id = sessions.id
             )
         """)
+    await _configure_checkpoint()
+    graph = builder.compile(checkpointer=memory)
     try:
         yield
     finally:
         bash_sessions.close_all()
         process_registry.stop_all()
+        if checkpoint_connection is not None:
+            await checkpoint_connection.close()
 
 
 app = FastAPI(
@@ -126,16 +130,22 @@ checkpoint_path = Path(settings.DB_PATH)
 if not checkpoint_path.is_absolute():
     checkpoint_path = APP_HOME / checkpoint_path
 checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-checkpoint_connection = sqlite3.connect(
-    str(checkpoint_path),
-    check_same_thread=False,
-)
-atexit.register(checkpoint_connection.close)
-checkpoint_connection.execute("PRAGMA journal_mode=WAL")
-checkpoint_connection.execute("PRAGMA busy_timeout=5000")
-memory = SqliteSaver(checkpoint_connection)
-memory.setup()
-graph = builder.compile(checkpointer=memory)
+checkpoint_connection = None
+memory = None
+
+
+async def _configure_checkpoint() -> None:
+    global checkpoint_connection, memory
+    checkpoint_connection = await aiosqlite.connect(str(checkpoint_path))
+    await checkpoint_connection.execute("PRAGMA journal_mode=WAL")
+    await checkpoint_connection.execute("PRAGMA busy_timeout=5000")
+    memory = AsyncSqliteSaver(checkpoint_connection)
+    await memory.setup()
+
+
+# Import-time topology for static tests; FastAPI lifespan replaces it with
+# the AsyncSqliteSaver-backed graph before serving any request.
+graph = builder.compile()
 
 app.include_router(settings_router)
 app.include_router(knowledge_router)
@@ -207,8 +217,7 @@ def _run_config(session_id: str) -> dict:
 
 
 async def _delete_checkpoint_thread(session_id: str) -> None:
-    """SqliteSaver 3.x provides synchronous delete_thread only."""
-    await asyncio.to_thread(memory.delete_thread, session_id)
+    await memory.adelete_thread(session_id)
 
 
 def _get_interrupts(chunk: dict) -> tuple:

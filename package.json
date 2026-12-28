@@ -1,6 +1,6 @@
 {
   "name": "coding-agent",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "面向本地开发者的可治理 AI 编程助手：todo 依赖图、持久 Git Bash、分级审批、循环保护、成本预算和可观测指标。",
   "main": "electron/main.js",
   "directories": {
