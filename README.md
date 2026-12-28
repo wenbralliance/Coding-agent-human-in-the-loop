@@ -7,16 +7,16 @@
 ![LangGraph](https://img.shields.io/badge/Agent-LangGraph-1C3C3C)
 ![Electron](https://img.shields.io/badge/Desktop-Electron-47848F?logo=electron&logoColor=white)
 ![Platform](https://img.shields.io/badge/Desktop-Windows-0078D4)
-![Version](https://img.shields.io/badge/Version-1.3.0-brightgreen)
+![Version](https://img.shields.io/badge/Version-1.3.1-brightgreen)
 
 > 个人项目，仍在持续迭代。当前桌面版优先支持 Windows。
 
 ## 版本信息
 
-**当前版本：v1.3.0 — Project Intelligence（项目智能与多 Agent）**
+**当前版本：v1.3.1 — Project Intelligence（项目智能与多 Agent）**
 发布日期：2026-11-26
-发布分支：`release-v1.3.0-project-intelligence`
-Git 标签：`v1.3.0`
+发布分支：`release-v1.3.1-project-intelligence`
+Git 标签：`v1.3.1`
 
 Project Intelligence 把本地 Coding Agent 升级为理解项目结构、支持多会话并发、多 Agent 角色协作、真实验证门禁、快照回滚和自动发布的工程化运行时。
 
@@ -287,7 +287,7 @@ EMBEDDING_API_KEY=your_embedding_api_key
 | `TOOL_OUTPUT_MAX_CHARS` | `6000` | 工具输出最大保留字符数 |
 | `CIRCUIT_BREAKER_THRESHOLD` | `5` | 连续临时失败多少次后开启熔断 |
 | `CIRCUIT_BREAKER_COOLDOWN` | `60` | 熔断冷却时间（秒） |
-| `WORKFLOW_VERSION` | `v1.3.0-project-intelligence` | 稳定工作流版本 |
+| `WORKFLOW_VERSION` | `v1.3.1-project-intelligence` | 稳定工作流版本 |
 | `CANARY_VERSION` | 空 | 灰度版本标签，留空关闭 |
 | `CANARY_PERCENT` | `0` | 按会话哈希分配的灰度比例 |
 
