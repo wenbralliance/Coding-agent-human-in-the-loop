@@ -542,6 +542,9 @@ def _resolve_cwd(raw_cwd: str, workspace: Path) -> Path:
 
 
 def _git_executable_for_status() -> str | None:
+    system_git = shutil.which("git.exe") or shutil.which("git")
+    if system_git:
+        return system_git
     try:
         bash = find_bash_executable()
     except BashUnavailableError:
@@ -555,7 +558,7 @@ def _git_executable_for_status() -> str | None:
         ):
             if candidate.is_file():
                 return str(candidate)
-    return shutil.which("git.exe") or shutil.which("git")
+    return None
 
 
 def _workspace_changed_file_snapshot(workspace: Path) -> dict[str, dict]:
@@ -581,7 +584,7 @@ def _workspace_changed_file_snapshot(workspace: Path) -> dict[str, dict]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=30,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
