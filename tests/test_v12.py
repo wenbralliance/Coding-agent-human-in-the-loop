@@ -34,7 +34,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import StateGraph, START, END
 from pydantic import BaseModel
 
-from app.api.main import app
+from app.api.main import app, _delete_checkpoint_thread
 from app.api.main import graph as agent_graph
 from app.agents.verifier import verifier_node
 from app.config import settings
@@ -599,6 +599,26 @@ class V12IntegrationTests(unittest.IsolatedAsyncioTestCase):
             manager.cleanup("session-b")
         finally:
             settings.WORKSPACE_PATH = old_workspace
+
+    async def test_empty_workspace_creates_valid_session_baseline(self) -> None:
+        base = _TEST_HOME / "empty-workspace"
+        base.mkdir(exist_ok=True)
+        manager = SessionWorkspaceManager(app_home=_TEST_HOME / "empty-isolated-home")
+        old_workspace = settings.WORKSPACE_PATH
+        settings.WORKSPACE_PATH = str(base)
+        try:
+            workspace = manager.ensure("empty-session")
+            self.assertTrue(Path(workspace.worktree_path, ".git").exists())
+            self.assertTrue(workspace.base_revision)
+            self.assertTrue(
+                Path(workspace.worktree_path, ".coding-agent-session-baseline").is_file()
+            )
+            manager.cleanup("empty-session")
+        finally:
+            settings.WORKSPACE_PATH = old_workspace
+
+    async def test_checkpoint_thread_deletion_uses_supported_sync_api(self) -> None:
+        await _delete_checkpoint_thread("thread-that-does-not-exist")
 
 
 def asyncio_run(coroutine):

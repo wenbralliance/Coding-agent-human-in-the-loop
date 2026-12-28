@@ -209,6 +209,11 @@ class SessionWorkspaceManager:
                 self._commit_snapshot(target, "chore: capture session starting workspace")
             else:
                 self._copy_non_git_workspace(base, target)
+                if not any(path.is_file() for path in target.rglob("*")):
+                    (target / ".coding-agent-session-baseline").write_text(
+                        "Baseline marker for an initially empty session workspace.\n",
+                        encoding="utf-8",
+                    )
                 self._run_git("-C", str(target), "init")
                 self._commit_snapshot(target, "chore: initialize isolated session workspace")
                 base_revision = self._run_git("-C", str(target), "rev-parse", "HEAD").stdout.strip()

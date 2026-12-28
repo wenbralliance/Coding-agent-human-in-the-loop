@@ -50,6 +50,7 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
+          overwrite_files: true
           files: |
             dist/CodingAgent-v*-Windows-x64.zip
             dist/CodingAgent-v*-Windows-x64.zip.sha256

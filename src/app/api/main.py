@@ -206,6 +206,11 @@ def _run_config(session_id: str) -> dict:
     return config
 
 
+async def _delete_checkpoint_thread(session_id: str) -> None:
+    """SqliteSaver 3.x provides synchronous delete_thread only."""
+    await asyncio.to_thread(memory.delete_thread, session_id)
+
+
 def _get_interrupts(chunk: dict) -> tuple:
     """
     LangGraph 的中断位于 updates 流的顶层：
@@ -566,7 +571,7 @@ async def cancel_task(session_id: str):
     shell_closed = bash_sessions.close(session_id)
     pids = process_registry.stop_session(session_id)
     todo_registry.clear(session_id)
-    await memory.adelete_thread(session_id)
+    await _delete_checkpoint_thread(session_id)
     record_audit(
         action="task_cancel",
         resource=session_id,
@@ -593,7 +598,7 @@ async def delete_session_endpoint(session_id: str):
     if counts is None:
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    await memory.adelete_thread(session_id)
+    await _delete_checkpoint_thread(session_id)
     process_registry.stop_session(session_id)
     bash_sessions.close(session_id)
     todo_registry.clear(session_id)
