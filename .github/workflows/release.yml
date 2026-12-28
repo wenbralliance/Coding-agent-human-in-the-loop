@@ -19,6 +19,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Verify release notes exist
+        shell: pwsh
+        run: |
+          $notes = ".github/release-notes/$env:GITHUB_REF_NAME.md"
+          if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) {
+            throw "缺少发布说明文件：$notes"
+          }
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -61,7 +68,7 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: .github/release-notes/${{ github.ref_name }}.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           overwrite_files: true

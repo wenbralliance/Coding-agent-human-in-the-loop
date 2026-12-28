@@ -617,8 +617,12 @@ class V12IntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             settings.WORKSPACE_PATH = old_workspace
 
-    async def test_checkpoint_thread_deletion_uses_supported_sync_api(self) -> None:
+    async def test_lifespan_uses_async_checkpoint_and_thread_deletion(self) -> None:
+        import app.api.main as main_module
+
         async with app.router.lifespan_context(app):
+            self.assertIsInstance(main_module.memory, AsyncSqliteSaver)
+            self.assertIs(main_module.graph.checkpointer, main_module.memory)
             await _delete_checkpoint_thread("thread-that-does-not-exist")
 
 
